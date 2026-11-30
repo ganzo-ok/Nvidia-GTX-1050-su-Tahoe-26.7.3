@@ -1,0 +1,2151 @@
+// PascalPost 0.4.0: POST GP107, poi confronto BAR1 / finestra PRAMIN in sola lettura della VRAM.
+//
+// PRIMO KEXT CHE SCRIVE SULLA GPU. Si attiva solo con il boot-arg -ppost: senza, probe() rifiuta il
+// dispositivo e lo prende PascalProbe (punteggio più basso). Tutto quello che scrive è volatile
+// (registri e memoria interna del PMU): la flash della scheda non viene toccata.
+//
+// Sequenza copiata da nouveau (Linux, MIT): subdev/devinit/gm200.c (gm200_devinit_post, pmu_load,
+// pmu_code, pmu_data, pmu_args, pmu_exec), falcon/gm200.c e falcon/gp102.c (reset del falcon PMU),
+// subdev/bios/pmu.c (descrittori delle app PMU). Analisi in ANALISI_04_POST_GP107.md.
+//
+//   1. legge la VBIOS dal metodo ACPI PEGP._ROM (come PascalProbe 0.3.0);
+//   2. se il POST è già fatto (0x02240c bit 1) non fa niente;
+//   3. reset del falcon PMU, carica l'app DEVINIT (tipo 0x04) e le tabelle di init (BIT 'I'), la esegue
+//      e aspetta la fine (0x10a040 bit 0x2000, massimo 2 s);
+//   4. carica ed esegue l'app PRE_OS (tipo 0x01), come nouveau;
+//   5. rilegge lo stato e la VRAM;
+//   6. dopo il POST legge e pubblica i registri di bind delle BAR (0x1700, 0x1704, 0x1710, 0x1714) e
+//      lo stato VPR (0x100cd0), tutti in sola lettura;
+//   7. per sei offset legge 64 byte da BAR1 e 64 byte dallo stesso indirizzo fisico tramite la finestra
+//      PRAMIN (BAR0 + 0x700000, base in 0x1700) e pubblica se coincidono. L'unica scrittura è il
+//      registro della finestra 0x1700, rimesso al valore originale alla fine. La VRAM non viene scritta.
+//      Analisi in ANALISI_05_BAR1_VRAM.md.
+//   8. (novità 0.5.0) SOLO con il boot-arg -ppostwr: primo test di scrittura nella VRAM, progettato in
+//      ANALISI_06_PROGETTO_SCRITTURA_VRAM.md. Una pagina da 4 KiB all'indirizzo fisico 0x01000000:
+//      controlli preliminari, salvataggio, motivo A via BAR1, motivo ~A via PRAMIN, ripristino
+//      dell'originale, controllo delle pagine vicine. Pubblica solo gli esiti ("PS-wr-*").
+//      Senza -ppostwr la 0.5.0 si comporta come la 0.4.0.
+//   9. (novità 0.6.0) dopo il POST, SOLO LETTURE: tabella dei dispositivi PTOP (0x022700-0x0227fc) e
+//      stato della FIFO (PBDMA, runlist, USERD, interrupt, PCCSR dei primi 16 canali), pubblicati come
+//      "PS-ptop" e "PS-fifo-regs" (dati grezzi, decodificati a parte). Serve a scegliere runlist e
+//      PBDMA per il primo comando alla GPU (ANALISI_07_PRIMO_COMANDO_GPU.md).
+//  10. (novità 0.7.0) SOLO con il boot-arg -ppostcmd: primo comando alla GPU, progettato in
+//      ANALISI_08_PROGETTO_TEST12_COMANDO.md. Canale 0 in un TSG sulla runlist 5 (copy engine LCE2,
+//      PBDMA 2), tabelle delle pagine Pascal con mappatura identica di 11 pagine a 16 MiB, un solo
+//      GPFIFO con un semaphore release dell'host (nessun firmware). Interrupt della GPU lasciati spenti:
+//      tutto in polling. Smontaggio e ripristino della VRAM comunque vada. Esiti in "PS-cmd-*".
+//      (0.8.0, dopo il Test 12) accende il copy engine LCE2 in PMC_ENABLE (bit 21 = indice di reset
+//      PTOP, come nvkm_mc_enable) e lo rimette com'era alla fine; corregge l'attesa TLB (nouveau aspetta
+//      0x100c80 & 0x00ff0000 DIVERSO da zero); controlla che la runlist 5 non sia bloccata (0x002630).
+//  11. (novità 0.9.0) SOLO con il boot-arg -ppostce: prima copia di VRAM fatta dal copy engine LCE2,
+//      progettata in ANALISI_09_PROGETTO_TEST14_COPY_ENGINE.md. Stesso canale del Test 13 con 13 pagine
+//      mappate; SET_OBJECT PASCAL_DMA_COPY_B (0xC1B5) sul sottocanale 4, copia di 4 KiB da 0x0100B000 a
+//      0x0100C000 con LAUNCH_DMA 0x38E e semaphore del motore. Esiti in "PS-ce-*". cmdTest invariato.
+//  12. (novità 0.10.0, ANALISI_10) SOLO con -ppostq: coda di 5 voci GPFIFO con kick in due tempi e 4 copie
+//      da 512 KiB in VRAM, con timestamp dei semaphore (velocità). Esiti in "PS-q-*".
+//  13. (novità 0.10.0, ANALISI_10) SOLO con -ppostsys: copia di 512 KiB dalla RAM del Mac alla VRAM e
+//      ritorno (buffer contiguo, indirizzo da IODMACommand, PTE di sistema coerente). Esiti in "PS-sys-*".
+//      cmdTest e ceTest invariati.
+//  14. (novità 0.11.0, ANALISI_12) SOLO con -ppostgr: ricognizione di SEC2 e GR senza firmware. Accende per un
+//      momento GR e SEC2 in PMC_ENABLE, legge firma prod/debug, stato dei falcon, topologia GPC/TPC, VPR/WPR,
+//      poi li rimette in reset. Esiti in "PS-gr-*". I test precedenti sono invariati.
+//  15. (novità 0.12.0, ANALISI_13) SOLO con -ppostscrub: esegue lo scrubber VPR firmato NVIDIA
+//      (linux-firmware nvidia/gp102/nvdec/scrubber.bin, incorporato da build_12.sh) sul falcon NVDEC con la
+//      firma di produzione, come gp102_fb_vpr_scrub di nouveau. Esiti in "PS-scrub-*".
+//  16. (novità 0.13.0, ANALISI_14 fase 1) user client per pascalctl: le prove 8 e 10-15 si possono lanciare
+//      dopo il login con "sudo pascalctl test <nome>" (solo root, un client, una prova per volta), senza
+//      riavviare. All'avvio il comportamento è quello della 0.12.0. Esiti in "PS-ctl-*" e nelle "PS-*" di ogni prova.
+//  17. (novità 0.14.0, ANALISI_15 fase 2) pascalctl fw: firmware NVIDIA caricati dal programma, accettati solo se
+//      dimensione e SHA-256 coincidono con firmware/SHA256_01.txt (tabella incorporata). pascalctl reset: GPU spenta
+//      e riaccesa con DGPU._OFF/_ON (SSDT di test), stato PCI salvato/ripristinato, nuovo POST. Esiti in "PS-reset-*".
+//      La VBIOS resta in memoria dopo l'avvio (serve al reset).
+//
+// Boot-arg:
+//   -ppost         abilita il kext (altrimenti non fa niente)
+//   -ppostnopreos  salta il passo 4
+//   -ppostwr       abilita il passo 8 (scrittura e ripristino di una pagina VRAM)
+//   -ppostcmd      abilita il passo 10 (primo comando alla GPU)
+//   -ppostce       abilita il passo 11 (copia di VRAM con il copy engine)
+//   -ppostq        abilita il passo 12 (coda di comandi, Test 15)
+//   -ppostsys      abilita il passo 13 (copie RAM <-> VRAM, Test 16)
+//   -ppostgr       abilita il passo 14 (ricognizione SEC2/GR, Test 17)
+//   -ppostscrub    abilita il passo 15 (scrubber della VPR, Test 18)
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOUserClient.h>
+#include <kern/clock.h>
+#include <libkern/version.h>
+#include <pexpert/pexpert.h>
+#include <mach/kmod.h>
+
+#define PSLOG(fmt, ...) IOLog("PascalPost: " fmt "\n", ##__VA_ARGS__)
+
+extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
+extern "C" { KMOD_EXPLICIT_DECL(it.xps9560.PascalPost, "0.14.0", _start, _stop) }
+extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
+
+// --- registri BAR0 (nouveau) ---
+static constexpr uint32_t NV_PMC_BOOT_0     = 0x000000;
+static constexpr uint32_t NV_PMC_ENABLE     = 0x000200;
+static constexpr uint32_t NV_PTIMER_TIME_0  = 0x009400;
+static constexpr uint32_t NV_DEVINIT_STATUS = 0x02240c; // bit 1 = POST eseguito
+static constexpr uint32_t NV_TOP_FBPA_COUNT = 0x02243c;
+static constexpr uint32_t NV_PFB_MMU_LOCAL_MEMORY_RANGE = 0x100ce0;
+static constexpr uint32_t NV_PFBPA_AMOUNT   = 0x90020c; // MB per FBPA, passo 0x4000
+static constexpr uint32_t NV_PFBPA_STRIDE   = 0x4000;
+
+// --- falcon PMU, base 0x10a000 (falcon/gm200.c, falcon/gp102.c, devinit/gm200.c) ---
+static constexpr uint32_t PMU = 0x10a000;
+static constexpr uint32_t FLCN_IRQMCLR  = PMU + 0x014;
+static constexpr uint32_t FLCN_MAILBOX  = PMU + 0x040;  // devinit: 0x5000 prima dell'avvio, bit 0x2000 = finito
+static constexpr uint32_t FLCN_IRQDEST  = PMU + 0x048;
+static constexpr uint32_t FLCN_HWCFG_ID = PMU + 0x084;  // nouveau ci scrive PMC_BOOT_0
+static constexpr uint32_t FLCN_CPUCTL   = PMU + 0x100;
+static constexpr uint32_t FLCN_BOOTVEC  = PMU + 0x104;
+static constexpr uint32_t FLCN_DMACTL   = PMU + 0x10c;  // bit 1-2: scrubbing della memoria in corso
+static constexpr uint32_t FLCN_IMEMC    = PMU + 0x180;
+static constexpr uint32_t FLCN_IMEMD    = PMU + 0x184;
+static constexpr uint32_t FLCN_IMEMT    = PMU + 0x188;
+static constexpr uint32_t FLCN_DMEMC    = PMU + 0x1c0;
+static constexpr uint32_t FLCN_DMEMD    = PMU + 0x1c4;
+static constexpr uint32_t FLCN_ENGCTL   = PMU + 0x3c0;  // bit 0: reset del motore (gp102_flcn_reset_eng)
+
+// --- bind delle BAR e finestra PRAMIN (header NVIDIA gm107/dev_bus.h, nouveau bar/gf100.c, instmem/nv50.c) ---
+static constexpr uint32_t NV_PBUS_BAR0_WINDOW = 0x001700; // BASE 23:0 = indirizzo fisico >> 16, TARGET 25:24 (0 = VRAM)
+static constexpr uint32_t NV_PBUS_BAR1_BLOCK  = 0x001704; // MODE bit 31: 0 = fisico (reset), 1 = virtuale
+static constexpr uint32_t NV_PBUS_BIND_STATUS = 0x001710;
+static constexpr uint32_t NV_PBUS_BAR2_BLOCK  = 0x001714;
+static constexpr uint32_t NV_PFB_VPR_STATUS   = 0x100cd0; // nouveau gp102_fb_vpr_scrub_required: bit 0x10 = VPR bloccata
+static constexpr uint32_t NV_PRAMIN           = 0x700000; // finestra da 1 MiB in BAR0
+static constexpr uint32_t kPraminSize         = 0x100000;
+
+// --- test di scrittura (novità 0.5.0, ANALISI_06) ---
+static constexpr uint32_t kWrTarget = 0x01000000;   // 16 MiB: dentro BAR1, contenuto non deterministico tra Test 8 e 9
+static constexpr uint32_t kWrPage   = 0x1000;
+static constexpr uint32_t kWrWords  = kWrPage / 4;
+static constexpr uint32_t kNoError  = 0xFFFFFFFFu;
+
+// --- primo comando alla GPU (novità 0.7.0, ANALISI_08 §2-§3) ---
+// 11 pagine a 16 MiB, indirizzo virtuale GPU = indirizzo fisico = offset in BAR1 (modo fisico)
+static constexpr uint32_t kCmdBase   = 0x01000000;
+static constexpr uint32_t kCmdPages  = 11;
+static constexpr uint32_t kCmdSize   = kCmdPages * 0x1000;
+static constexpr uint32_t kCmdInst   = kCmdBase + 0x0000;   // blocco istanza con RAMFC
+static constexpr uint32_t kCmdPd3    = kCmdBase + 0x1000;
+static constexpr uint32_t kCmdPd2    = kCmdBase + 0x2000;
+static constexpr uint32_t kCmdPd1    = kCmdBase + 0x3000;
+static constexpr uint32_t kCmdPd0    = kCmdBase + 0x4000;
+static constexpr uint32_t kCmdPt     = kCmdBase + 0x5000;
+static constexpr uint32_t kCmdUserd  = kCmdBase + 0x6000;
+static constexpr uint32_t kCmdGpfifo = kCmdBase + 0x7000;   // 512 voci da 8 byte
+static constexpr uint32_t kCmdPb     = kCmdBase + 0x8000;
+static constexpr uint32_t kCmdRl     = kCmdBase + 0x9000;
+static constexpr uint32_t kCmdSem    = kCmdBase + 0xA000;
+static constexpr uint32_t kCmdChid   = 0, kCmdTsg = 0;
+static constexpr uint32_t kCmdRunl   = 5, kCmdPbdma = 2, kCmdEngn = 5;   // LCE2 (Test 11)
+static constexpr uint32_t kCmdPayload = 0xCAFE1234u;
+
+static constexpr uint32_t NV_PFIFO_INTR      = 0x002100;
+static constexpr uint32_t NV_PFIFO_USERD_BAR1 = 0x002254;   // nouveau: 0x10000000 | indirizzo BAR1 >> 12
+static constexpr uint32_t NV_PFIFO_RL_BASE   = 0x002270;
+static constexpr uint32_t NV_PFIFO_RL_SUBMIT = 0x002274;
+static constexpr uint32_t NV_PFIFO_RL_INFO   = 0x002284;   // + runlist * 8, bit 20 = aggiornamento in corso
+static constexpr uint32_t NV_PFIFO_RUNQ_MAP  = 0x002390;   // + pbdma * 4, maschera delle runlist servite
+static constexpr uint32_t NV_PFIFO_PREEMPT   = 0x002634;
+static constexpr uint32_t NV_PFIFO_ENGN_STAT = 0x002640;   // + motore * 8
+static constexpr uint32_t NV_PFIFO_RUNQ_STAT = 0x003080;   // + pbdma * 4, 0xe000 = occupata
+static constexpr uint32_t NV_PPBDMA_INTR     = 0x040108;   // + pbdma * 0x2000
+static constexpr uint32_t NV_PPBDMA_13C      = 0x04013c;   // + pbdma * 0x2000
+static constexpr uint32_t NV_PCCSR_INST      = 0x800000;   // + chid * 8
+static constexpr uint32_t NV_PCCSR_CTRL      = 0x800004;   // + chid * 8: 0x400 start, 0x800 stop
+static constexpr uint32_t NV_MMU_CTRL        = 0x100c80;
+static constexpr uint32_t NV_MMU_INV_PDB     = 0x100cb8;
+static constexpr uint32_t NV_MMU_INV_TRIGGER = 0x100cbc;
+static constexpr uint32_t NV_MMU_INV_PDB_HI  = 0x100cec;
+static constexpr uint32_t NV_PFIFO_RL_BLOCK  = 0x002630;   // BIT(runlist) = runlist bloccata (gk104_runl_block)
+static constexpr uint32_t kCmdEngnPmc        = 1u << 21;   // PTOP: LCE2 reset 21 -> nvkm_top_reset = BIT(21)
+
+static constexpr uint32_t gp100Pde(uint32_t table) { return (table >> 4) | (1u << 1); }   // aperture VRAM
+static constexpr uint32_t gp100Pte(uint32_t page)  { return (page >> 4) | 1u; }           // VALID, aperture VRAM 0
+
+// --- copia di VRAM con il copy engine LCE2 (novità 0.9.0, ANALISI_09) ---
+// Stesse strutture del Test 13 nelle prime 11 pagine, più sorgente e destinazione.
+static constexpr uint32_t kCePages   = 13;
+static constexpr uint32_t kCeSize    = kCePages * 0x1000;
+static constexpr uint32_t kCeSemHost = kCmdBase + 0xA000;   // semaphore dell'host (come il Test 13)
+static constexpr uint32_t kCeSemCe   = kCmdBase + 0xA010;   // semaphore rilasciato dal copy engine
+static constexpr uint32_t kCeSrc     = kCmdBase + 0xB000;
+static constexpr uint32_t kCeDst     = kCmdBase + 0xC000;
+static constexpr uint32_t kCeWords   = 0x1000 / 4;
+static constexpr uint32_t kCeClass   = 0xC1B5;              // PASCAL_DMA_COPY_B (nouveau gp102_ce)
+static constexpr uint32_t kCeSubc    = 4;                   // nouveau: NvSubCopy
+static constexpr uint32_t kCePayload = 0xC1B5600Du;
+static constexpr uint32_t kCeDstFill = 0xDEADBEEFu;
+// LAUNCH_DMA (clc1b5.h): NON_PIPELINED 2 | FLUSH 1<<2 | SEMAPHORE ONE_WORD 1<<3 | SRC PITCH 1<<7 |
+// DST PITCH 1<<8 | MULTI_LINE 1<<9; interrupt nessuno, indirizzi virtuali. nouveau usa 0x386 senza semaphore.
+static constexpr uint32_t kCeLaunch  = 0x2u | (1u << 2) | (1u << 3) | (1u << 7) | (1u << 8) | (1u << 9);
+static_assert(kCeLaunch == 0x38E, "LAUNCH_DMA");
+static constexpr uint32_t kCeRegBase      = 2 * 0x80;       // gp100_ce_intr: base = istanza * 0x80, LCE2
+static constexpr uint32_t NV_CE_INTR_MASK = 0x10440c;       // + kCeRegBase
+static constexpr uint32_t NV_CE_INTR      = 0x104410;       // + kCeRegBase: 1 blockpipe, 2 nonblockpipe, 4 launcherr
+static constexpr uint32_t NV_CE_LAUNCHERR = 0x104418;       // + kCeRegBase: codice 3:0
+static constexpr uint32_t NV_PFIFO_MMU_FAULT_ID = 0x00259c; // gf100_fifo_intr_mmu_fault: un bit per unità
+static constexpr uint32_t NV_PFIFO_FAULT_INFO   = 0x002800; // + unità * 0x10 (gp100_fifo_intr_mmu_fault_unit)
+static constexpr uint32_t kCeFaultUnit = 27;                // PTOP (Test 11): fault id di LCE2
+static constexpr uint32_t kEngnCount   = 9;                 // stato motori 0..8 (punto aperto: indice di 0x002640)
+static constexpr uint32_t pbHdr(uint32_t subc, uint32_t mthd, uint32_t n) {   // metodo incrementale
+    return 0x20000000u | (n << 16) | (subc << 13) | (mthd >> 2);
+}
+static_assert(pbHdr(0, 0x10, 4) == 0x20040004 && pbHdr(4, 0x000, 1) == 0x20018000 &&
+              pbHdr(4, 0x240, 3) == 0x20038090 && pbHdr(4, 0x400, 8) == 0x20088100 &&
+              pbHdr(4, 0x300, 1) == 0x200180C0, "intestazioni del pushbuffer (ANALISI_09 §3)");
+
+// --- coda di comandi e copie RAM <-> VRAM (novità 0.10.0, ANALISI_10) ---
+static constexpr uint32_t kChPages = 15;                    // strutture: le 13 pagine del Test 14 + PT2 + PT3
+static constexpr uint32_t kChSize  = kChPages * 0x1000;
+static constexpr uint32_t kChPt2   = kCmdBase + 0xD000;     // PD0[9]:  VA 0x01200000-0x013FFFFF
+static constexpr uint32_t kChPt3   = kCmdBase + 0xE000;     // PD0[10]: VA 0x01400000-0x015FFFFF
+static constexpr uint32_t kChSlots = 5;                     // semaphore a 16 byte: kCmdSem + k * 0x10
+static constexpr uint32_t kHostPayload = 0x51500000u;       // slot 0, semaphore dell'host (T0)
+// LAUNCH_DMA come nouveau (0x386) con SEMAPHORE_TYPE = RELEASE_FOUR_WORD (2 << 3): valore + timestamp
+static constexpr uint32_t kChLaunch4 = 0x2u | (1u << 2) | (2u << 3) | (1u << 7) | (1u << 8) | (1u << 9);
+static_assert(kChLaunch4 == 0x396, "LAUNCH_DMA a quattro parole");
+static constexpr uint32_t kQSrc = 0x01200000, kQDst = 0x01400000;   // Test 15: 2 MiB ciascuna (PT2, PT3)
+static constexpr uint32_t kQBytes = 0x200000, kQChunk = 0x80000, kQCopies = 4;
+static constexpr uint32_t kSysBuf = 0x100000, kSysHalf = 0x80000;   // Test 16: buffer di 1 MiB nella RAM
+static constexpr uint32_t kSysVaH0 = 0x01100000, kSysVaH1 = 0x01180000;   // PT voci 256-511
+static constexpr uint32_t kSysV = 0x01200000;               // 512 KiB di VRAM (PT2 voci 0-127)
+static constexpr uint32_t kPteSys = 0xD;                    // VALID | APERTURE 2 (sistema coerente) | VOL
+static constexpr uint32_t kFill = 0xDEADBEEFu;
+static constexpr uint32_t semSlot(uint32_t k) { return kCmdSem + k * 0x10; }
+static constexpr uint32_t slotPayload(uint32_t k) { return k ? (0xC1B50000u | k) : kHostPayload; }
+static constexpr uint32_t qPat(uint32_t j) { return j * 0x9E3779B1u + 0x1C8D0000u; }
+static_assert(((kSysVaH0 >> 12) & 0x1ff) == 256 && ((kSysV >> 21) & 0xff) == 9 && ((kQDst >> 21) & 0xff) == 10,
+              "indici delle tabelle (ANALISI_10 §2)");
+
+static constexpr uint32_t kRomChunk = 0x1000, kRomMax = 0x30000;
+static constexpr uint8_t  kAppPreOs = 0x01, kAppDevinit = 0x04;
+
+// descrittore di un'app PMU della VBIOS (nouveau nvbios_pmuR)
+struct VSave { uint32_t base, size; uint32_t *buf; };      // area di VRAM salvata prima di un test
+struct ChDiag { uint32_t pfifo, fault, ceIntr, launchErr; };
+
+struct PmuApp {
+    uint32_t init_addr_pmu, args_addr_pmu;
+    uint32_t boot_addr, boot_addr_pmu, boot_size;
+    uint32_t code_addr, code_addr_pmu, code_size;
+    uint32_t data_addr, data_addr_pmu, data_size;
+};
+
+class PascalPost : public IOService {
+    OSDeclareDefaultStructors(PascalPost)
+
+    IOPCIDevice *fPci  = nullptr;
+    IOMemoryMap *fBar0 = nullptr;
+    IOMemoryMap *fBar1 = nullptr;
+    volatile uint8_t *fMmio = nullptr;
+    uint32_t fBar0Len = 0;
+    OSData *fRom = nullptr;
+
+    uint32_t rd32(uint32_t off) const {
+        if (!fMmio || off + 4 > fBar0Len) return 0xFFFFFFFFu;
+        return *(volatile uint32_t *)(fMmio + off);
+    }
+    void wr32(uint32_t off, uint32_t v) {
+        if (!fMmio || off + 4 > fBar0Len) return;
+        *(volatile uint32_t *)(fMmio + off) = v;
+    }
+    void mask32(uint32_t off, uint32_t m, uint32_t v) { wr32(off, (rd32(off) & ~m) | v); }
+    void put32(const char *key, uint32_t v) { setProperty(key, v, 32); }
+
+    // lettura dalla VBIOS: oltre la fine restituisce zeri (nouveau legge parole intere anche a fine tabella)
+    uint32_t romLen() const { return fRom ? fRom->getLength() : 0; }
+    uint8_t rom8(uint32_t o) const { return o < romLen() ? ((const uint8_t *)fRom->getBytesNoCopy())[o] : 0; }
+    uint16_t rom16(uint32_t o) const { return (uint16_t)(rom8(o) | (rom8(o + 1) << 8)); }
+    uint32_t rom32(uint32_t o) const { return (uint32_t)rom16(o) | ((uint32_t)rom16(o + 2) << 16); }
+
+    bool readVbios();
+    bool findBitToken(char id, uint8_t *ver, uint16_t *size, uint16_t *ptr) const;
+    bool findPmuApp(uint8_t type, PmuApp *app) const;
+    bool resetPmu();
+    void pmuCode(uint32_t pmu, uint32_t img, uint32_t len, bool sec);
+    void pmuData(uint32_t pmu, uint32_t img, uint32_t len);
+    uint32_t pmuArgs(uint32_t argp, uint32_t argi);
+    void pmuExec(uint32_t init_addr);
+    bool loadApp(const PmuApp &app);
+    bool runDevinit();
+    void runPreOs();
+    void report(const char *prefix);
+    void probeBar1();
+    void reportBarBinds();
+    void compareSample(uint32_t index, uint32_t offset, volatile const uint8_t *bar1);
+    void praminWindow(uint32_t phys) {
+        wr32(NV_PBUS_BAR0_WINDOW, (phys & ~(kPraminSize - 1)) >> 16);   // TARGET 0 = VRAM
+        (void)rd32(NV_PBUS_BAR0_WINDOW);
+    }
+    uint32_t praminRd(uint32_t phys) const { return rd32(NV_PRAMIN + (phys & (kPraminSize - 1))); }
+    void praminWr(uint32_t phys, uint32_t v) { wr32(NV_PRAMIN + (phys & (kPraminSize - 1)), v); }
+    void writeTest(volatile uint8_t *bar1, bool cmpOk);
+    void reportFifo();
+    bool waitReg(uint32_t reg, uint32_t mask, bool wantSet, uint32_t timeoutUs);
+    void cmdTest(volatile uint8_t *bar1, bool cmpOk);
+    void ceTest(volatile uint8_t *bar1, bool cmpOk);
+    void engnStatus(const char *key);
+    // 0.10.0 (ANALISI_10)
+    volatile uint32_t *fV = nullptr;                        // BAR1 in modo fisico: offset = indirizzo VRAM
+    void vW(uint32_t a, uint32_t v) { fV[a / 4] = v; }
+    uint32_t vR(uint32_t a) const { return fV[a / 4]; }
+    void putK(const char *p, const char *n, uint32_t v);
+    void strK(const char *p, const char *n, const char *s);
+    bool vSave(VSave &s);
+    bool vRestore(VSave &s);
+    const char *chPrecheck(bool cmpOk);
+    void ptSet(uint32_t pt, uint32_t idx, uint64_t addr, uint32_t flags);
+    void chBuild();
+    uint32_t pbSeg0(uint32_t at);
+    uint32_t pbCopy(uint32_t at, uint32_t slot, uint32_t src, uint32_t dst, uint32_t lines);
+    void gpEntry(uint32_t i, uint32_t seg, uint32_t words);
+    bool chTablesOk();
+    bool chStart(const char *p, bool *tlbOk);
+    bool chKick(uint32_t put, uint32_t first, uint32_t last, uint32_t *waitedUs);
+    uint64_t semTs(uint32_t k);
+    void putSpan(const char *p, const char *name, uint32_t a, uint32_t b, uint32_t bytes);
+    void chDiag(const char *p, bool started, ChDiag *d);
+    bool chStop(const char *p, uint32_t savedPmc, uint32_t savedUserd);
+    void qTest(volatile uint8_t *bar1, bool cmpOk);
+    void sysTest(volatile uint8_t *bar1, bool cmpOk);
+    void grRecon();   // 0.11.0 (ANALISI_12)
+    void scrubTest(); // 0.12.0 (ANALISI_13)
+    // 0.13.0 (ANALISI_14): comandi da pascalctl
+    const char *fCmdFlag = nullptr;     // prova richiesta dal comando in corso
+    uint32_t fCmdSeq = 0;
+    IOLock *fCmdLock = nullptr;
+    volatile UInt32 fClientOpen = 0;
+    bool testEnabled(const char *flag) const;
+public:
+    IOReturn runCommand(uint32_t id, uint64_t *seqOut);
+    void status(uint64_t out[5]);
+    bool claimClient();
+    void releaseClient();
+    // 0.14.0 (ANALISI_15)
+    IOReturn fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut);
+    uint64_t fwMask() const;
+    IOReturn resetGpu();
+    void status7(uint64_t out[7]);
+private:
+    OSData *fFw[32] = {};
+    uint32_t fResetCount = 0;
+    bool fGone = false;
+    void vprInfo(const char *key);
+    bool vprScrubRequired();
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(PascalPost, IOService)
+
+static bool bootFlag(const char *name) { int dummy = 0; return PE_parse_boot_argn(name, &dummy, sizeof dummy); }
+
+bool PascalPost::readVbios() {
+    IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, fPci->getProperty("acpi-device"));
+    if (!acpi || acpi->validateObject("_ROM") != kIOReturnSuccess) { PSLOG("VBIOS: _ROM non disponibile"); return false; }
+    fRom = OSData::withCapacity(kRomMax);
+    if (!fRom) return false;
+    for (uint32_t off = 0; off < kRomMax; off += kRomChunk) {
+        OSNumber *a0 = OSNumber::withNumber(off, 32), *a1 = OSNumber::withNumber(kRomChunk, 32);
+        OSObject *params[2] = { a0, a1 };
+        OSObject *res = nullptr;
+        IOReturn err = (a0 && a1) ? acpi->evaluateObject("_ROM", &res, params, 2) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(a0); OSSafeReleaseNULL(a1);
+        OSData *chunk = OSDynamicCast(OSData, res);
+        bool good = err == kIOReturnSuccess && chunk && chunk->getLength() == kRomChunk;
+        if (good) fRom->appendBytes(chunk);
+        OSSafeReleaseNULL(res);
+        if (!good) { PSLOG("VBIOS: _ROM(0x%x) fallito (0x%x)", off, err); break; }
+    }
+    bool ok = romLen() >= 0x1000 && rom8(0) == 0x55 && rom8(1) == 0xAA;
+    PSLOG("VBIOS: %u KB, firma %s", romLen() >> 10, ok ? "ok" : "assente");
+    return ok;
+}
+
+bool PascalPost::findBitToken(char id, uint8_t *ver, uint16_t *size, uint16_t *ptr) const {
+    const uint8_t *p = (const uint8_t *)fRom->getBytesNoCopy();
+    uint32_t len = romLen();
+    for (uint32_t bit = 0; bit + 12 <= len; bit++) {
+        if (p[bit] != 0xFF || p[bit + 1] != 0xB8 || p[bit + 2] != 'B' || p[bit + 3] != 'I' || p[bit + 4] != 'T') continue;
+        uint8_t hdr = rom8(bit + 8), tsz = rom8(bit + 9), cnt = rom8(bit + 10);
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t t = bit + hdr + i * tsz;
+            if (rom8(t) == (uint8_t)id) { *ver = rom8(t + 1); *size = rom16(t + 2); *ptr = rom16(t + 4); return true; }
+        }
+        return false;
+    }
+    return false;
+}
+
+// nouveau nvbios_pmuTe / pmuEe / pmuEp / pmuRm
+bool PascalPost::findPmuApp(uint8_t type, PmuApp *a) const {
+    uint8_t ver; uint16_t size, ptr;
+    if (!findBitToken('p', &ver, &size, &ptr) || ver != 2 || size < 4) return false;
+    uint32_t tab = rom32(ptr);
+    if (!tab || tab + 4 > romLen()) return false;
+    uint8_t hdr = rom8(tab + 1), elen = rom8(tab + 2), cnt = rom8(tab + 3);
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t e = tab + hdr + i * elen;
+        if (rom8(e) != type) continue;
+        uint32_t d = rom32(e + 2);
+        if (d + 0x30 > romLen()) return false;
+        a->init_addr_pmu = rom32(d + 0x08);
+        a->args_addr_pmu = rom32(d + 0x0c);
+        a->boot_addr     = d + 0x30;
+        a->boot_addr_pmu = rom32(d + 0x10) + rom32(d + 0x18);
+        a->boot_size     = rom32(d + 0x1c) - rom32(d + 0x18);
+        a->code_addr     = a->boot_addr + a->boot_size;
+        a->code_addr_pmu = a->boot_addr_pmu + a->boot_size;
+        a->code_size     = rom32(d + 0x20);
+        a->data_addr     = d + 0x30 + rom32(d + 0x24);
+        a->data_addr_pmu = rom32(d + 0x28);
+        a->data_size     = rom32(d + 0x2c);
+        // controlli che nouveau non fa: niente dimensioni assurde, tutto dentro la ROM
+        bool sane = a->boot_size <= 0x10000 && a->code_size <= 0x10000 && a->data_size <= 0x10000 &&
+                    a->code_addr + a->code_size <= romLen() && a->data_addr + a->data_size <= romLen();
+        PSLOG("app PMU 0x%02x: boot 0x%x->0x%x (%u) code 0x%x->0x%x (%u) data 0x%x->0x%x (%u) init 0x%x args 0x%x%s",
+              type, a->boot_addr, a->boot_addr_pmu, a->boot_size, a->code_addr, a->code_addr_pmu, a->code_size,
+              a->data_addr, a->data_addr_pmu, a->data_size, a->init_addr_pmu, a->args_addr_pmu, sane ? "" : " NON VALIDA");
+        return sane;
+    }
+    return false;
+}
+
+// nvkm_falcon_reset per gp102_pmu_flcn: gm200_flcn_disable, poi gm200_flcn_enable
+bool PascalPost::resetPmu() {
+    auto resetEng = [this]() -> bool {          // gp102_flcn_reset_eng + gm200_flcn_reset_wait_mem_scrubbing
+        mask32(FLCN_ENGCTL, 1, 1);
+        IODelay(10);
+        mask32(FLCN_ENGCTL, 1, 0);
+        for (int i = 0; i < 100; i++) {         // 10 ms
+            if (!(rd32(FLCN_DMACTL) & 0x6)) return true;
+            IODelay(100);
+        }
+        PSLOG("reset PMU: scrubbing della memoria non finito (DMACTL 0x%08x)", rd32(FLCN_DMACTL));
+        return false;
+    };
+    // disable
+    mask32(FLCN_IRQDEST, 0x3, 0);
+    wr32(FLCN_IRQMCLR, 0xffffffff);
+    if (!resetEng()) return false;
+    // enable
+    if (!resetEng()) return false;
+    wr32(FLCN_HWCFG_ID, rd32(NV_PMC_BOOT_0));
+    return true;
+}
+
+void PascalPost::pmuCode(uint32_t pmu, uint32_t img, uint32_t len, bool sec) {
+    wr32(FLCN_IMEMC, 0x01000000 | (sec ? 0x10000000 : 0) | pmu);
+    uint32_t i;
+    for (i = 0; i < len; i += 4) {
+        if ((i & 0xff) == 0) wr32(FLCN_IMEMT, (pmu + i) >> 8);
+        wr32(FLCN_IMEMD, rom32(img + i));
+    }
+    while (i & 0xff) { wr32(FLCN_IMEMD, 0); i += 4; }
+}
+
+void PascalPost::pmuData(uint32_t pmu, uint32_t img, uint32_t len) {
+    wr32(FLCN_DMEMC, 0x01000000 | pmu);
+    for (uint32_t i = 0; i < len; i += 4) wr32(FLCN_DMEMD, rom32(img + i));
+}
+
+uint32_t PascalPost::pmuArgs(uint32_t argp, uint32_t argi) {
+    wr32(FLCN_DMEMC, argp);
+    wr32(FLCN_DMEMC, rd32(FLCN_DMEMD) + argi);
+    return rd32(FLCN_DMEMD);
+}
+
+void PascalPost::pmuExec(uint32_t init_addr) {
+    wr32(FLCN_BOOTVEC, init_addr);
+    wr32(FLCN_DMACTL, 0);
+    wr32(FLCN_CPUCTL, 0x2);
+}
+
+bool PascalPost::loadApp(const PmuApp &a) {
+    if (!resetPmu()) return false;
+    pmuCode(a.boot_addr_pmu, a.boot_addr, a.boot_size, false);
+    pmuCode(a.code_addr_pmu, a.code_addr, a.code_size, true);
+    pmuData(a.data_addr_pmu, a.data_addr, a.data_size);
+    return true;
+}
+
+// gm200_devinit_post
+bool PascalPost::runDevinit() {
+    uint8_t ver; uint16_t size, I;
+    if (!findBitToken('I', &ver, &size, &I) || ver != 1 || size < 0x1c) {
+        PSLOG("token BIT 'I' assente o non valido"); setProperty("PS-result", "BIT I non valido"); return false;
+    }
+    PmuApp app;
+    if (!findPmuApp(kAppDevinit, &app)) { setProperty("PS-result", "app DEVINIT non trovata"); return false; }
+    if (!loadApp(app)) { setProperty("PS-result", "reset PMU fallito"); return false; }
+
+    uint32_t t1 = rom16(I + 0x14), l1 = rom16(I + 0x16), t2 = rom16(I + 0x18), l2 = rom16(I + 0x1a);
+    uint32_t d1 = pmuArgs(app.args_addr_pmu + 0x08, 0x08);
+    pmuData(d1, t1, l1);
+    uint32_t d2 = pmuArgs(app.args_addr_pmu + 0x08, 0x10);
+    pmuData(d2, t2, l2);
+    PSLOG("tabelle init: 0x%x (%u B) -> DMEM 0x%x, 0x%x (%u B) -> DMEM 0x%x", t1, l1, d1, t2, l2, d2);
+    put32("PS-init-table1-dmem", d1); put32("PS-init-table2-dmem", d2);
+
+    wr32(FLCN_MAILBOX, 0x5000);
+    pmuExec(app.init_addr_pmu);
+    uint64_t t0 = 0, now = 0;
+    clock_get_uptime(&t0);
+    bool done = false;
+    uint32_t mb = 0;
+    for (int ms = 0; ms < 2000; ms++) {
+        mb = rd32(FLCN_MAILBOX);
+        if (mb & 0x2000) { done = true; break; }
+        IOSleep(1);
+    }
+    clock_get_uptime(&now);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - t0, &ns);
+    PSLOG("DEVINIT %s dopo %llu ms (mailbox 0x%08x, cpuctl 0x%08x)", done ? "FINITO" : "TIMEOUT",
+          (unsigned long long)(ns / 1000000), mb, rd32(FLCN_CPUCTL));
+    put32("PS-devinit-ms", (uint32_t)(ns / 1000000)); put32("PS-mailbox", mb); put32("PS-cpuctl", rd32(FLCN_CPUCTL));
+    setProperty("PS-result", done ? "devinit finito" : "devinit timeout");
+    return done;
+}
+
+// gm200_devinit_preos: esegue PRE_OS senza aspettare il risultato
+void PascalPost::runPreOs() {
+    PmuApp app;
+    if (!findPmuApp(kAppPreOs, &app)) { setProperty("PS-preos", "non trovata"); return; }
+    if (!loadApp(app)) { setProperty("PS-preos", "reset PMU fallito"); return; }
+    pmuExec(app.init_addr_pmu);
+    setProperty("PS-preos", "avviata");
+    PSLOG("PRE_OS avviata");
+}
+
+void PascalPost::report(const char *prefix) {
+    char key[40];
+    uint32_t devinit = rd32(NV_DEVINIT_STATUS), memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+    uint32_t enable = rd32(NV_PMC_ENABLE), fbpa = rd32(NV_TOP_FBPA_COUNT), totalMB = 0;
+    snprintf(key, sizeof key, "PS-%s-devinit", prefix); put32(key, devinit);
+    snprintf(key, sizeof key, "PS-%s-mem-range", prefix); put32(key, memrng);
+    snprintf(key, sizeof key, "PS-%s-pmc-enable", prefix); put32(key, enable);
+    for (uint32_t i = 0; i < 2; i++) {
+        uint32_t mb = rd32(NV_PFBPA_AMOUNT + i * NV_PFBPA_STRIDE);
+        snprintf(key, sizeof key, "PS-%s-fbpa%u-amount", prefix, i); put32(key, mb);
+        if (i < fbpa && mb && (mb >> 16) != 0xbadf && mb <= 16384) totalMB += mb;
+    }
+    snprintf(key, sizeof key, "PS-%s-vram-mb", prefix); put32(key, totalMB);
+    PSLOG("[%s] DEVINIT 0x%08x MEM_RANGE 0x%08x PMC_ENABLE 0x%08x VRAM %u MB", prefix, devinit, memrng, enable, totalMB);
+}
+
+static constexpr uint32_t kSampleWords = 16;   // 64 byte per campione
+
+static uint32_t fnv1a(const uint32_t *w, uint32_t n) {
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t byte = 0; byte < sizeof(uint32_t); byte++) {
+            hash ^= (w[i] >> (byte * 8)) & 0xFF;
+            hash *= 16777619u;
+        }
+    return hash;
+}
+
+// solo letture: come sono legate le BAR e se c'è una regione VPR bloccata
+void PascalPost::reportBarBinds() {
+    uint32_t win = rd32(NV_PBUS_BAR0_WINDOW), bar1 = rd32(NV_PBUS_BAR1_BLOCK);
+    uint32_t bind = rd32(NV_PBUS_BIND_STATUS), bar2 = rd32(NV_PBUS_BAR2_BLOCK), vpr = rd32(NV_PFB_VPR_STATUS);
+    put32("PS-bar0-window", win); put32("PS-bar1-block", bar1); put32("PS-bind-status", bind);
+    put32("PS-bar2-block", bar2); put32("PS-vpr-status", vpr);
+    setProperty("PS-bar1-mode", (bar1 & 0x80000000u) ? "virtuale" : "fisico");
+    PSLOG("BAR0_WINDOW 0x%08x BAR1_BLOCK 0x%08x (%s) BIND_STATUS 0x%08x BAR2_BLOCK 0x%08x VPR 0x%08x",
+          win, bar1, (bar1 & 0x80000000u) ? "virtuale" : "fisico", bind, bar2, vpr);
+}
+
+// 64 byte da BAR1[offset] e dallo stesso indirizzo fisico via PRAMIN; il chiamante gestisce 0x1700
+void PascalPost::compareSample(uint32_t index, uint32_t offset, volatile const uint8_t *bar1) {
+    uint32_t a[kSampleWords], b[kSampleWords];
+    volatile const uint32_t *p = (volatile const uint32_t *)(bar1 + offset);
+    for (uint32_t i = 0; i < kSampleWords; i++) a[i] = p[i];
+
+    wr32(NV_PBUS_BAR0_WINDOW, (offset & ~(kPraminSize - 1)) >> 16);   // TARGET 0 = VRAM
+    (void)rd32(NV_PBUS_BAR0_WINDOW);                                    // la scrittura arriva prima delle letture
+    uint32_t in = offset & (kPraminSize - 1);
+    for (uint32_t i = 0; i < kSampleWords; i++) b[i] = rd32(NV_PRAMIN + in + i * 4);
+
+    bool match = true;
+    for (uint32_t i = 0; i < kSampleWords; i++) if (a[i] != b[i]) match = false;
+    uint32_t ha = fnv1a(a, kSampleWords), hb = fnv1a(b, kSampleWords);
+
+    char key[48];
+    snprintf(key, sizeof key, "PS-cmp-%u-offset", index); put32(key, offset);
+    snprintf(key, sizeof key, "PS-cmp-%u-bar1-hash", index); put32(key, ha);
+    snprintf(key, sizeof key, "PS-cmp-%u-pramin-hash", index); put32(key, hb);
+    snprintf(key, sizeof key, "PS-cmp-%u-bar1-word0", index); put32(key, a[0]);
+    snprintf(key, sizeof key, "PS-cmp-%u-pramin-word0", index); put32(key, b[0]);
+    snprintf(key, sizeof key, "PS-cmp-%u-match", index); setProperty(key, match ? "Yes" : "No");
+    PSLOG("confronto %u offset 0x%08x: BAR1 0x%08x PRAMIN 0x%08x -> %s",
+          index, offset, ha, hb, match ? "UGUALI" : "diversi");
+}
+
+// hash FNV-1a di una pagina letta da BAR1, senza buffer
+static uint32_t pageHash(volatile const uint32_t *p) {
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < kWrWords; i++) {
+        uint32_t w = p[i];
+        for (uint32_t byte = 0; byte < 4; byte++) { hash ^= (w >> (byte * 8)) & 0xFF; hash *= 16777619u; }
+    }
+    return hash;
+}
+
+static uint32_t patternA(uint32_t i) { return 0xA5000000u | (i * 4); }   // dipende dall'indirizzo
+
+// ANALISI_06 §4-§6. Il chiamante rimette a posto la finestra 0x1700 dopo.
+void PascalPost::writeTest(volatile uint8_t *bar1, bool cmpOk) {
+    if (!testEnabled("-ppostwr")) { if (!fCmdFlag) setProperty("PS-wr-enabled", "No"); return; }
+    setProperty("PS-wr-enabled", "Yes");
+    put32("PS-wr-target", kWrTarget);
+
+    // §4 controlli preliminari
+    uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+    uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
+    const char *fail = nullptr;
+    if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
+    else if (vram != (4ULL << 30) || (memrng & 0x40000000u)) fail = "VRAM diversa da 4 GiB";
+    else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
+    else if (rd32(NV_PBUS_BIND_STATUS) != 0) fail = "bind BAR in corso";
+    else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
+    if (fail) { setProperty("PS-wr-precheck", fail); setProperty("PS-wr-result", "non eseguito"); PSLOG("scrittura: %s", fail); return; }
+
+    uint32_t *saved = (uint32_t *)IOMalloc(kWrPage), *check = (uint32_t *)IOMalloc(kWrPage);
+    if (!saved || !check) {
+        if (saved) IOFree(saved, kWrPage);
+        if (check) IOFree(check, kWrPage);
+        setProperty("PS-wr-precheck", "memoria"); setProperty("PS-wr-result", "non eseguito");
+        return;
+    }
+    volatile uint32_t *page = (volatile uint32_t *)(bar1 + kWrTarget);
+    volatile const uint32_t *before = (volatile const uint32_t *)(bar1 + kWrTarget - kWrPage);
+    volatile const uint32_t *after  = (volatile const uint32_t *)(bar1 + kWrTarget + kWrPage);
+
+    // la pagina deve essere stabile e uguale nei due canali; si salvano gli hash dei vicini
+    for (uint32_t i = 0; i < kWrWords; i++) saved[i] = page[i];
+    for (uint32_t i = 0; i < kWrWords; i++) check[i] = page[i];
+    praminWindow(kWrTarget);
+    bool stable = true, sameChannels = true;
+    for (uint32_t i = 0; i < kWrWords; i++) {
+        if (saved[i] != check[i]) stable = false;
+        if (saved[i] != praminRd(kWrTarget + i * 4)) sameChannels = false;
+    }
+    uint32_t hBefore0 = pageHash(before), hAfter0 = pageHash(after);
+    if (!stable || !sameChannels) {
+        setProperty("PS-wr-precheck", !stable ? "pagina instabile" : "pagina diversa tra BAR1 e PRAMIN");
+        setProperty("PS-wr-result", "non eseguito");
+        IOFree(saved, kWrPage); IOFree(check, kWrPage);
+        return;
+    }
+    setProperty("PS-wr-precheck", "ok");
+
+    uint32_t firstError = kNoError;
+    auto note = [&firstError](uint32_t i) { if (firstError == kNoError) firstError = i * 4; };
+
+    // §5.2-3 motivo A via BAR1, riletto da BAR1 e PRAMIN
+    for (uint32_t i = 0; i < kWrWords; i++) page[i] = patternA(i);
+    OSSynchronizeIO();
+    (void)page[kWrWords - 1];                 // le scritture PCIe sono "posted": la lettura le fa arrivare
+    uint32_t aBar1 = 0, aPramin = 0;
+    for (uint32_t i = 0; i < kWrWords; i++) if (page[i] != patternA(i)) { aBar1++; note(i); }
+    for (uint32_t i = 0; i < kWrWords; i++) if (praminRd(kWrTarget + i * 4) != patternA(i)) { aPramin++; note(i); }
+
+    // §5.4-5 motivo ~A via PRAMIN, riletto da PRAMIN e BAR1
+    for (uint32_t i = 0; i < kWrWords; i++) praminWr(kWrTarget + i * 4, ~patternA(i));
+    OSSynchronizeIO();
+    (void)praminRd(kWrTarget + kWrPage - 4);
+    uint32_t bPramin = 0, bBar1 = 0;
+    for (uint32_t i = 0; i < kWrWords; i++) if (praminRd(kWrTarget + i * 4) != ~patternA(i)) { bPramin++; note(i); }
+    for (uint32_t i = 0; i < kWrWords; i++) if (page[i] != ~patternA(i)) { bBar1++; note(i); }
+
+    // §5.6-7 ripristino dell'originale via BAR1, verificato nei due canali
+    for (uint32_t i = 0; i < kWrWords; i++) page[i] = saved[i];
+    OSSynchronizeIO();
+    (void)page[kWrWords - 1];
+    bool restoreOk = true;
+    for (uint32_t i = 0; i < kWrWords; i++)
+        if (page[i] != saved[i] || praminRd(kWrTarget + i * 4) != saved[i]) restoreOk = false;
+
+    // §5.8 i vicini non devono essere cambiati
+    bool neighborsOk = pageHash(before) == hBefore0 && pageHash(after) == hAfter0;
+
+    put32("PS-wr-a-bar1-errors", aBar1); put32("PS-wr-a-pramin-errors", aPramin);
+    put32("PS-wr-b-pramin-errors", bPramin); put32("PS-wr-b-bar1-errors", bBar1);
+    put32("PS-wr-first-error-offset", firstError);
+    setProperty("PS-wr-restore-ok", restoreOk ? "Yes" : "No");
+    setProperty("PS-wr-neighbors-ok", neighborsOk ? "Yes" : "No");
+    bool ok = !aBar1 && !aPramin && !bPramin && !bBar1 && restoreOk && neighborsOk;
+    setProperty("PS-wr-result", ok ? "scrittura e ripristino ok" : "errori");
+    PSLOG("scrittura 0x%08x: A bar1 %u pramin %u, ~A pramin %u bar1 %u, ripristino %s, vicini %s -> %s",
+          kWrTarget, aBar1, aPramin, bPramin, bBar1, restoreOk ? "ok" : "NO", neighborsOk ? "ok" : "NO",
+          ok ? "OK" : "ERRORI");
+    IOFree(saved, kWrPage); IOFree(check, kWrPage);
+}
+
+// Solo letture (ANALISI_07 §6). I registri sono pubblicati in un ordine fisso: la tabella kFifoRegs qui
+// sotto è anche la chiave per decodificare "PS-fifo-regs" (una parola a 32 bit per registro).
+static const uint32_t kFifoRegs[] = {
+    0x000200, 0x000204,                                         // PMC_ENABLE, enable PBDMA
+    0x002004, 0x002254, 0x002270, 0x002274,                     // PBDMA presenti?, USERD BAR1, runlist base/submit
+    0x002280, 0x002284, 0x002288, 0x00228c, 0x002290, 0x002294, // stato delle runlist 0-2 (base, info)
+    0x002298, 0x00229c, 0x0022a0, 0x0022a4, 0x0022a8, 0x0022ac, // runlist 3-5
+    0x002390, 0x002394, 0x002398, 0x00239c,                     // PBDMA -> runlist
+    0x002100, 0x002140, 0x002a04, 0x002630, 0x002634,           // intr, intr_en, ?, block runlist, preempt
+    0x800000, 0x800004, 0x800008, 0x80000c, 0x800010, 0x800014, 0x800018, 0x80001c,  // PCCSR canali 0-3
+    0x800020, 0x800024, 0x800028, 0x80002c, 0x800030, 0x800034, 0x800038, 0x80003c,  // PCCSR canali 4-7
+};
+
+void PascalPost::reportFifo() {
+    static constexpr uint32_t kPtop = 0x022700, kPtopWords = 64;
+    uint32_t ptop[kPtopWords];
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < kPtopWords; i++) { ptop[i] = rd32(kPtop + i * 4); if (ptop[i]) used++; }
+    OSData *d = OSData::withBytes(ptop, sizeof ptop);
+    if (d) { setProperty("PS-ptop", d); d->release(); }
+    put32("PS-ptop-nonzero", used);
+
+    constexpr uint32_t n = sizeof(kFifoRegs) / sizeof(kFifoRegs[0]);
+    uint32_t vals[n];
+    for (uint32_t i = 0; i < n; i++) vals[i] = rd32(kFifoRegs[i]);
+    OSData *f = OSData::withBytes(vals, sizeof vals);
+    if (f) { setProperty("PS-fifo-regs", f); f->release(); }
+    put32("PS-fifo-regs-count", n);
+    PSLOG("PTOP: %u voci non nulle; FIFO: %u registri letti (PMC_ENABLE 0x%08x, 0x204 0x%08x)",
+          used, n, vals[0], vals[1]);
+}
+
+// attende che (reg & mask) sia diverso da zero (wantSet) o zero (!wantSet), con passo di 10 us
+bool PascalPost::waitReg(uint32_t reg, uint32_t mask, bool wantSet, uint32_t timeoutUs) {
+    for (uint32_t t = 0; t <= timeoutUs; t += 10) {
+        bool set = (rd32(reg) & mask) != 0;
+        if (set == wantSet) return true;
+        IODelay(10);
+    }
+    return false;
+}
+
+// ANALISI_08 §3-§5. Il chiamante rimette a posto la finestra 0x1700 dopo.
+void PascalPost::cmdTest(volatile uint8_t *bar1, bool cmpOk) {
+    if (!testEnabled("-ppostcmd")) { if (!fCmdFlag) setProperty("PS-cmd-enabled", "No"); return; }
+    setProperty("PS-cmd-enabled", "Yes");
+    volatile uint32_t *m = (volatile uint32_t *)bar1;      // BAR1 in modo fisico: offset = indirizzo VRAM
+    auto W = [m](uint32_t a, uint32_t v) { m[a / 4] = v; };
+    auto R = [m](uint32_t a) -> uint32_t { return m[a / 4]; };
+
+    // §4.1 controlli preliminari: se uno fallisce non si scrive niente
+    uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+    uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
+    const char *fail = nullptr;
+    if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
+    else if (vram != (4ULL << 30)) fail = "VRAM diversa da 4 GiB";
+    else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
+    else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
+    else if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) fail = "canale 0 già in uso";
+    else if (rd32(NV_PFIFO_RL_BASE) != 0) fail = "runlist già caricata";
+    else if (!((rd32(NV_PFIFO_RUNQ_MAP + kCmdPbdma * 4) >> kCmdRunl) & 1)) fail = "PBDMA 2 non serve la runlist 5";
+    else if (rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4) & 0xe000) fail = "PBDMA 2 occupata";
+    else if (rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8) & 0x00100000) fail = "aggiornamento runlist in corso";
+    else if (rd32(NV_PFIFO_USERD_BAR1) != 0) fail = "USERD BAR1 già impostato";
+    else if (rd32(NV_PFIFO_RL_BLOCK) & (1u << kCmdRunl)) fail = "runlist 5 bloccata";
+    if (fail) { setProperty("PS-cmd-precheck", fail); setProperty("PS-cmd-result", "non eseguito"); PSLOG("comando: %s", fail); return; }
+
+    uint32_t *saved = (uint32_t *)IOMalloc(kCmdSize);
+    if (!saved) { setProperty("PS-cmd-precheck", "memoria"); setProperty("PS-cmd-result", "non eseguito"); return; }
+    setProperty("PS-cmd-precheck", "ok");
+    for (uint32_t i = 0; i < kCmdSize / 4; i++) saved[i] = R(kCmdBase + i * 4);
+
+    // §3 strutture in VRAM, scritte via BAR1
+    for (uint32_t a = kCmdBase; a < kCmdBase + kCmdSize; a += 4) W(a, 0);
+    W(kCmdPd3, gp100Pde(kCmdPd2));
+    W(kCmdPd2, gp100Pde(kCmdPd1));
+    W(kCmdPd1, gp100Pde(kCmdPd0));
+    W(kCmdPd0 + ((kCmdBase >> 21) & 0xff) * 16 + 8, gp100Pde(kCmdPt));   // byte 8-15: tabella da 4 KiB
+    for (uint32_t i = 0; i < kCmdPages; i++) W(kCmdPt + ((kCmdBase >> 12) & 0x1ff) * 8 + i * 8, gp100Pte(kCmdBase + i * 0x1000));
+    W(kCmdInst + 0x200, kCmdPd3 | (1u << 10) | (1u << 11));   // VER2, pagine grandi da 64 KiB, VRAM
+    W(kCmdInst + 0x208, 0xffffffffu);
+    W(kCmdInst + 0x20c, 0x0001ffffu);
+    static const struct { uint32_t off, val; } ramfc[] = {     // gk104_chan_ramfc_write
+        { 0x08, kCmdUserd }, { 0x0c, 0 }, { 0x10, 0x0000face }, { 0x30, 0xfffff902 },
+        { 0x48, kCmdGpfifo }, { 0x4c, 9u << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
+        { 0x9c, 0x00000100 }, { 0xac, 0x0000001f }, { 0xb8, 0xf8000000 }, { 0xe4, 0 },
+        { 0xe8, kCmdChid }, { 0xf8, 0x10003080 }, { 0xfc, 0x10000010 },
+    };
+    for (const auto &r : ramfc) W(kCmdInst + r.off, r.val);
+    // pushbuffer: SEMAPHOREA..D (clc06f.h), RELEASE a 4 byte
+    W(kCmdPb + 0x00, 0x20000000u | (4u << 16) | (0x10 >> 2));
+    W(kCmdPb + 0x04, 0);
+    W(kCmdPb + 0x08, kCmdSem);
+    W(kCmdPb + 0x0c, kCmdPayload);
+    W(kCmdPb + 0x10, 0x2u | (1u << 24));
+    W(kCmdGpfifo + 0x0, kCmdPb);
+    W(kCmdGpfifo + 0x4, 5u << 10);
+    // runlist: intestazione TSG (gk110_runl_insert_cgrp) e canale (gp100_runl_insert_chan, runq 0)
+    W(kCmdRl + 0x0, (1u << 26) | (128u << 18) | (3u << 14) | 0x2000u | kCmdTsg);
+    W(kCmdRl + 0x4, 0);
+    W(kCmdRl + 0x8, kCmdChid);
+    W(kCmdRl + 0xc, kCmdInst >> 12);
+    OSSynchronizeIO();
+    (void)R(kCmdRl + 0xc);
+
+    // le strutture devono essere identiche viste da PRAMIN (stessa finestra da 1 MiB)
+    praminWindow(kCmdBase);
+    bool tablesOk = true;
+    for (uint32_t a = kCmdBase; a < kCmdBase + kCmdSize; a += 4) if (praminRd(a) != R(a)) { tablesOk = false; break; }
+    setProperty("PS-cmd-tables-ok", tablesOk ? "Yes" : "No");
+
+    bool runlistOk = false, kicked = false, done = false, tlbOk = false;
+    uint32_t gpGet = 0, sem = 0, waitedUs = 0;
+    uint32_t savedUserd = rd32(NV_PFIFO_USERD_BAR1);
+    uint32_t savedPmc = rd32(NV_PMC_ENABLE);
+    put32("PS-cmd-pmc-before", savedPmc);
+    if (tablesOk) {
+        // accende LCE2 (nvkm_mc_enable: bit di PMC_ENABLE dall'indice di reset PTOP) e rilegge
+        mask32(NV_PMC_ENABLE, kCmdEngnPmc, kCmdEngnPmc);
+        put32("PS-cmd-pmc-after", rd32(NV_PMC_ENABLE));
+        IODelay(20);
+        // §4.3 invalidazione TLB (gp100_vmm_invalidate_pdb + gf100_vmm_invalidate)
+        tlbOk = waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);     // "free flush slots" diverso da zero
+        wr32(NV_MMU_INV_PDB, (kCmdPd3 >> 12) << 4);
+        wr32(NV_MMU_INV_PDB_HI, 0);
+        wr32(NV_MMU_INV_TRIGGER, 0x80000001);
+        tlbOk = waitReg(NV_MMU_CTRL, 0x00008000, true, 2000) && tlbOk;
+        // §4.4-6 USERD, PBDMA 2 (interrupt lasciati spenti), bind e start del canale
+        wr32(NV_PFIFO_USERD_BAR1, 0x10000000u | (kCmdUserd >> 12));
+        mask32(NV_PPBDMA_13C + kCmdPbdma * 0x2000, 0x10000100, 0);
+        wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);
+        wr32(NV_PCCSR_INST + kCmdChid * 8, 0x80000000u | (kCmdInst >> 12));
+        mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x400, 0x400);
+        // §4.7 runlist
+        wr32(NV_PFIFO_RL_BASE, kCmdRl >> 12);
+        wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 2);
+        runlistOk = waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000);
+        // §4.8-9 kick: GP_PUT = 1 nella USERD via BAR1, poi attesa di GP_GET e del semaphore
+        if (runlistOk) {
+            W(kCmdUserd + 0x8c, 1);
+            OSSynchronizeIO();
+            (void)R(kCmdUserd + 0x8c);
+            kicked = true;
+            for (waitedUs = 0; waitedUs <= 100000; waitedUs += 10) {
+                gpGet = R(kCmdUserd + 0x88);
+                sem = R(kCmdSem);
+                if (gpGet == 1 && sem == kCmdPayload) { done = true; break; }
+                IODelay(10);
+            }
+        }
+    }
+
+    // diagnosi, letta prima dello smontaggio
+    put32("PS-cmd-pfifo-intr", rd32(NV_PFIFO_INTR));
+    put32("PS-cmd-pbdma-intr", rd32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000));
+    put32("PS-cmd-engine-status", rd32(NV_PFIFO_ENGN_STAT + kCmdEngn * 8));
+    put32("PS-cmd-runlist-info", rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8));
+    put32("PS-cmd-pbdma-status", rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4));
+    put32("PS-cmd-pccsr-ctrl", rd32(NV_PCCSR_CTRL + kCmdChid * 8));
+    put32("PS-cmd-mmu-ctrl", rd32(NV_MMU_CTRL));
+    put32("PS-cmd-runlist-block", rd32(NV_PFIFO_RL_BLOCK));
+    put32("PS-cmd-gp-get", gpGet);
+    put32("PS-cmd-semaphore", sem);
+    put32("PS-cmd-waited-us", waitedUs);
+    setProperty("PS-cmd-tlb-ok", tlbOk ? "Yes" : "No");
+    setProperty("PS-cmd-runlist-ok", runlistOk ? "Yes" : "No");
+    setProperty("PS-cmd-kicked", kicked ? "Yes" : "No");
+
+    // §4.10 smontaggio, comunque sia andata
+    bool teardownOk = true;
+    if (tablesOk) {
+        mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x800, 0x800);
+        wr32(NV_PFIFO_PREEMPT, 0x01000000u | kCmdTsg);
+        teardownOk = waitReg(NV_PFIFO_PREEMPT, 0x00100000, false, 100000) && teardownOk;
+        wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 0);
+        teardownOk = waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000) && teardownOk;
+        wr32(NV_PCCSR_INST + kCmdChid * 8, 0);
+        wr32(NV_PFIFO_RL_BASE, 0);
+        wr32(NV_PFIFO_USERD_BAR1, savedUserd);
+        wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);   // pulisce eventuali interrupt pendenti
+        teardownOk = teardownOk && rd32(NV_PCCSR_INST + kCmdChid * 8) == 0;
+        // LCE2 torna com'era (spento se lo era prima del test)
+        mask32(NV_PMC_ENABLE, kCmdEngnPmc, savedPmc & kCmdEngnPmc);
+        put32("PS-cmd-pmc-restored", rd32(NV_PMC_ENABLE));
+        teardownOk = teardownOk && rd32(NV_PMC_ENABLE) == savedPmc;
+    }
+    for (uint32_t i = 0; i < kCmdSize / 4; i++) W(kCmdBase + i * 4, saved[i]);
+    OSSynchronizeIO();
+    bool restoreOk = true;
+    for (uint32_t i = 0; i < kCmdSize / 4; i++) if (R(kCmdBase + i * 4) != saved[i]) { restoreOk = false; break; }
+    IOFree(saved, kCmdSize);
+
+    setProperty("PS-cmd-teardown-ok", teardownOk ? "Yes" : "No");
+    setProperty("PS-cmd-restore-ok", restoreOk ? "Yes" : "No");
+    const char *result = done ? "comando eseguito" :
+                         !tablesOk ? "strutture non coerenti" :
+                         !runlistOk ? "runlist non accettata" :
+                         gpGet == 0 ? "GP_GET fermo (kick non visto?)" : "GP_GET avanzato ma semaphore assente";
+    setProperty("PS-cmd-result", result);
+    PSLOG("comando: %s (GP_GET %u, semaphore 0x%08x, %u us; smontaggio %s, ripristino %s)",
+          result, gpGet, sem, waitedUs, teardownOk ? "ok" : "NO", restoreOk ? "ok" : "NO");
+}
+
+void PascalPost::engnStatus(const char *key) {
+    char buf[kEngnCount * 11 + 1];
+    uint32_t pos = 0;
+    for (uint32_t n = 0; n < kEngnCount && pos < sizeof buf; n++)
+        pos += (uint32_t)snprintf(buf + pos, sizeof buf - pos, "%s%08x", n ? " " : "", rd32(NV_PFIFO_ENGN_STAT + n * 8));
+    setProperty(key, buf);
+}
+
+// ANALISI_09 §2-§5: copia di una pagina di VRAM con il copy engine LCE2. Il canale è quello del Test 13
+// (cmdTest), qui ricostruito per intero: cmdTest resta invariato. Il chiamante rimette a posto 0x1700.
+void PascalPost::ceTest(volatile uint8_t *bar1, bool cmpOk) {
+    if (!testEnabled("-ppostce")) { if (!fCmdFlag) setProperty("PS-ce-enabled", "No"); return; }
+    setProperty("PS-ce-enabled", "Yes");
+    volatile uint32_t *m = (volatile uint32_t *)bar1;      // BAR1 in modo fisico: offset = indirizzo VRAM
+    auto W = [m](uint32_t a, uint32_t v) { m[a / 4] = v; };
+    auto R = [m](uint32_t a) -> uint32_t { return m[a / 4]; };
+
+    // §4.1 controlli preliminari: se uno fallisce non si scrive niente
+    uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+    uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
+    const char *fail = nullptr;
+    if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
+    else if (vram != (4ULL << 30)) fail = "VRAM diversa da 4 GiB";
+    else if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) fail = "BAR1 non in modo fisico";
+    else if (!cmpOk) fail = "confronto BAR1/PRAMIN non 6/6";
+    else if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) fail = "canale 0 già in uso";
+    else if (rd32(NV_PFIFO_RL_BASE) != 0) fail = "runlist già caricata";
+    else if (!((rd32(NV_PFIFO_RUNQ_MAP + kCmdPbdma * 4) >> kCmdRunl) & 1)) fail = "PBDMA 2 non serve la runlist 5";
+    else if (rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4) & 0xe000) fail = "PBDMA 2 occupata";
+    else if (rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8) & 0x00100000) fail = "aggiornamento runlist in corso";
+    else if (rd32(NV_PFIFO_USERD_BAR1) != 0) fail = "USERD BAR1 già impostato";
+    else if (rd32(NV_PFIFO_RL_BLOCK) & (1u << kCmdRunl)) fail = "runlist 5 bloccata";
+    else if (rd32(NV_PFIFO_INTR) != 0) fail = "interrupt PFIFO pendenti";
+    else if (rd32(NV_PFIFO_MMU_FAULT_ID) != 0) fail = "fault MMU pendente";
+    else if (rd32(NV_PMC_ENABLE) & kCmdEngnPmc) fail = "LCE2 già acceso";
+    if (fail) { setProperty("PS-ce-precheck", fail); setProperty("PS-ce-result", "non eseguito"); PSLOG("copia CE: %s", fail); return; }
+
+    uint32_t *saved = (uint32_t *)IOMalloc(kCeSize);
+    if (!saved) { setProperty("PS-ce-precheck", "memoria"); setProperty("PS-ce-result", "non eseguito"); return; }
+    setProperty("PS-ce-precheck", "ok");
+    for (uint32_t i = 0; i < kCeSize / 4; i++) saved[i] = R(kCmdBase + i * 4);
+
+    // §2 strutture in VRAM, scritte via BAR1 (come cmdTest, ma 13 pagine mappate)
+    for (uint32_t a = kCmdBase; a < kCmdBase + kCeSize; a += 4) W(a, 0);
+    W(kCmdPd3, gp100Pde(kCmdPd2));
+    W(kCmdPd2, gp100Pde(kCmdPd1));
+    W(kCmdPd1, gp100Pde(kCmdPd0));
+    W(kCmdPd0 + ((kCmdBase >> 21) & 0xff) * 16 + 8, gp100Pde(kCmdPt));   // byte 8-15: tabella da 4 KiB
+    for (uint32_t i = 0; i < kCePages; i++) W(kCmdPt + ((kCmdBase >> 12) & 0x1ff) * 8 + i * 8, gp100Pte(kCmdBase + i * 0x1000));
+    W(kCmdInst + 0x200, kCmdPd3 | (1u << 10) | (1u << 11));   // VER2, pagine grandi da 64 KiB, VRAM
+    W(kCmdInst + 0x208, 0xffffffffu);
+    W(kCmdInst + 0x20c, 0x0001ffffu);
+    static const struct { uint32_t off, val; } ramfc[] = {     // gk104_chan_ramfc_write
+        { 0x08, kCmdUserd }, { 0x0c, 0 }, { 0x10, 0x0000face }, { 0x30, 0xfffff902 },
+        { 0x48, kCmdGpfifo }, { 0x4c, 9u << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
+        { 0x9c, 0x00000100 }, { 0xac, 0x0000001f }, { 0xb8, 0xf8000000 }, { 0xe4, 0 },
+        { 0xe8, kCmdChid }, { 0xf8, 0x10003080 }, { 0xfc, 0x10000010 },
+    };
+    for (const auto &r : ramfc) W(kCmdInst + r.off, r.val);
+    // §3 pushbuffer, 22 parole
+    const uint32_t pb[] = {
+        pbHdr(0, 0x010, 4), 0, kCeSemHost, kCmdPayload, 0x2u | (1u << 24),   // host: SEMAPHOREA..D, release 4 byte
+        pbHdr(kCeSubc, 0x000, 1), kCeClass,                                  // SET_OBJECT
+        pbHdr(kCeSubc, 0x240, 3), 0, kCeSemCe, kCePayload,                   // SET_SEMAPHORE_A/B/PAYLOAD
+        pbHdr(kCeSubc, 0x400, 8), 0, kCeSrc, 0, kCeDst,                      // OFFSET_IN/OUT alto, basso
+            0x1000, 0x1000, 0x1000, 1,                                       // PITCH_IN/OUT, LINE_LENGTH_IN, LINE_COUNT
+        pbHdr(kCeSubc, 0x300, 1), kCeLaunch,                                 // LAUNCH_DMA
+    };
+    constexpr uint32_t pbWords = sizeof pb / sizeof pb[0];
+    static_assert(pbWords == 22, "pushbuffer di 22 parole");
+    for (uint32_t i = 0; i < pbWords; i++) W(kCmdPb + i * 4, pb[i]);
+    W(kCmdGpfifo + 0x0, kCmdPb);
+    W(kCmdGpfifo + 0x4, pbWords << 10);
+    // runlist: intestazione TSG e canale, come cmdTest
+    W(kCmdRl + 0x0, (1u << 26) | (128u << 18) | (3u << 14) | 0x2000u | kCmdTsg);
+    W(kCmdRl + 0x4, 0);
+    W(kCmdRl + 0x8, kCmdChid);
+    W(kCmdRl + 0xc, kCmdInst >> 12);
+    // sorgente con contenuto noto, destinazione con un valore diverso
+    for (uint32_t i = 0; i < kCeWords; i++) { W(kCeSrc + i * 4, 0x1C8D0000u | i); W(kCeDst + i * 4, kCeDstFill); }
+    OSSynchronizeIO();
+    (void)R(kCeDst + 0xffc);
+
+    // tutte le 13 pagine identiche viste da PRAMIN (stessa finestra da 1 MiB)
+    praminWindow(kCmdBase);
+    bool tablesOk = true;
+    for (uint32_t a = kCmdBase; a < kCmdBase + kCeSize; a += 4) if (praminRd(a) != R(a)) { tablesOk = false; break; }
+    setProperty("PS-ce-tables-ok", tablesOk ? "Yes" : "No");
+
+    bool runlistOk = false, kicked = false, done = false, tlbOk = false;
+    uint32_t gpGet = 0, semHost = 0, semCe = 0, waitedUs = 0;
+    uint32_t savedUserd = rd32(NV_PFIFO_USERD_BAR1);
+    uint32_t savedPmc = rd32(NV_PMC_ENABLE);
+    put32("PS-ce-pmc-before", savedPmc);
+    if (tablesOk) {
+        // §4.3 come il Test 13: LCE2 acceso, TLB, USERD, PBDMA 2, bind e start, runlist 5
+        mask32(NV_PMC_ENABLE, kCmdEngnPmc, kCmdEngnPmc);
+        put32("PS-ce-pmc-after", rd32(NV_PMC_ENABLE));
+        IODelay(20);
+        tlbOk = waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);
+        wr32(NV_MMU_INV_PDB, (kCmdPd3 >> 12) << 4);
+        wr32(NV_MMU_INV_PDB_HI, 0);
+        wr32(NV_MMU_INV_TRIGGER, 0x80000001);
+        tlbOk = waitReg(NV_MMU_CTRL, 0x00008000, true, 2000) && tlbOk;
+        wr32(NV_PFIFO_USERD_BAR1, 0x10000000u | (kCmdUserd >> 12));
+        mask32(NV_PPBDMA_13C + kCmdPbdma * 0x2000, 0x10000100, 0);
+        wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);
+        wr32(NV_PCCSR_INST + kCmdChid * 8, 0x80000000u | (kCmdInst >> 12));
+        mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x400, 0x400);
+        wr32(NV_PFIFO_RL_BASE, kCmdRl >> 12);
+        wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 2);
+        runlistOk = waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000);
+        engnStatus("PS-ce-engn-before");
+        // §4.5-6 kick e attesa dei due semaphore
+        if (runlistOk) {
+            W(kCmdUserd + 0x8c, 1);
+            OSSynchronizeIO();
+            (void)R(kCmdUserd + 0x8c);
+            kicked = true;
+            for (waitedUs = 0; waitedUs <= 100000; waitedUs += 10) {
+                gpGet = R(kCmdUserd + 0x88);
+                semHost = R(kCeSemHost);
+                semCe = R(kCeSemCe);
+                if (gpGet == 1 && semHost == kCmdPayload && semCe == kCePayload) { done = true; break; }
+                IODelay(10);
+            }
+        }
+    }
+
+    // §4.7 diagnosi, letta prima dello smontaggio (LCE2 ancora acceso)
+    uint32_t pfifoIntr = rd32(NV_PFIFO_INTR), faultId = rd32(NV_PFIFO_MMU_FAULT_ID);
+    uint32_t ceIntr = 0, launchErr = 0;
+    put32("PS-ce-pfifo-intr", pfifoIntr);
+    put32("PS-ce-pbdma-intr", rd32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000));
+    put32("PS-ce-runlist-info", rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8));
+    put32("PS-ce-pbdma-status", rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4));
+    put32("PS-ce-pccsr-ctrl", rd32(NV_PCCSR_CTRL + kCmdChid * 8));
+    put32("PS-ce-runlist-block", rd32(NV_PFIFO_RL_BLOCK));
+    if (tablesOk) {
+        engnStatus("PS-ce-engn-after");
+        ceIntr = rd32(NV_CE_INTR + kCeRegBase);
+        launchErr = rd32(NV_CE_LAUNCHERR + kCeRegBase);
+        put32("PS-ce-intr", ceIntr);
+        put32("PS-ce-intr-mask", rd32(NV_CE_INTR_MASK + kCeRegBase));
+        put32("PS-ce-launcherr", launchErr);
+    }
+    put32("PS-ce-mmu-fault", faultId);
+    bool ceFault = (faultId >> kCeFaultUnit) & 1;
+    if (faultId) {
+        uint32_t unit = ceFault ? kCeFaultUnit : (uint32_t)__builtin_ctz(faultId);
+        uint32_t fb = NV_PFIFO_FAULT_INFO + unit * 0x10;
+        char info[96];
+        snprintf(info, sizeof info, "unita %u inst 0x%08x va 0x%08x:%08x tipo 0x%08x",
+                 unit, rd32(fb), rd32(fb + 8), rd32(fb + 4), rd32(fb + 0xc));
+        setProperty("PS-ce-fault-info", info);
+    }
+    put32("PS-ce-gp-get", gpGet);
+    put32("PS-ce-sem-host", semHost);
+    put32("PS-ce-sem-ce", semCe);
+    put32("PS-ce-waited-us", waitedUs);
+    setProperty("PS-ce-tlb-ok", tlbOk ? "Yes" : "No");
+    setProperty("PS-ce-runlist-ok", runlistOk ? "Yes" : "No");
+    setProperty("PS-ce-kicked", kicked ? "Yes" : "No");
+
+    // §4.8 confronto: destinazione = sorgente, sorgente intatta
+    uint32_t match = 0, firstBad = kNoError, badValue = 0;
+    bool srcIntact = true;
+    for (uint32_t i = 0; i < kCeWords; i++) {
+        uint32_t want = 0x1C8D0000u | i, got = R(kCeDst + i * 4);
+        if (got == want) match++;
+        else if (firstBad == kNoError) { firstBad = i; badValue = got; }
+        if (R(kCeSrc + i * 4) != want) srcIntact = false;
+    }
+    put32("PS-ce-match-words", match);
+    put32("PS-ce-first-bad", firstBad);
+    put32("PS-ce-bad-value", badValue);
+    setProperty("PS-ce-src-intact", srcIntact ? "Yes" : "No");
+
+    // §4.9-10 smontaggio, comunque sia andata (come cmdTest), e pulizia dei soli bit accesi dal test
+    bool teardownOk = true;
+    if (tablesOk) {
+        mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x800, 0x800);
+        wr32(NV_PFIFO_PREEMPT, 0x01000000u | kCmdTsg);
+        teardownOk = waitReg(NV_PFIFO_PREEMPT, 0x00100000, false, 100000) && teardownOk;
+        wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 0);
+        teardownOk = waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000) && teardownOk;
+        wr32(NV_PCCSR_INST + kCmdChid * 8, 0);
+        wr32(NV_PFIFO_RL_BASE, 0);
+        wr32(NV_PFIFO_USERD_BAR1, savedUserd);
+        wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);
+        teardownOk = teardownOk && rd32(NV_PCCSR_INST + kCmdChid * 8) == 0;
+        uint32_t ci = rd32(NV_CE_INTR + kCeRegBase) & 0x7;   // blockpipe, nonblockpipe, launcherr
+        if (ci) wr32(NV_CE_INTR + kCeRegBase, ci);
+        mask32(NV_PMC_ENABLE, kCmdEngnPmc, savedPmc & kCmdEngnPmc);   // LCE2 di nuovo in reset
+        put32("PS-ce-pmc-restored", rd32(NV_PMC_ENABLE));
+        teardownOk = teardownOk && rd32(NV_PMC_ENABLE) == savedPmc;
+        // prima del test erano 0 (controlli preliminari): si cancellano scrivendo 1
+        uint32_t f = rd32(NV_PFIFO_MMU_FAULT_ID); if (f) wr32(NV_PFIFO_MMU_FAULT_ID, f);
+        uint32_t p = rd32(NV_PFIFO_INTR);         if (p) wr32(NV_PFIFO_INTR, p);
+        put32("PS-ce-pfifo-intr-after", rd32(NV_PFIFO_INTR));
+        put32("PS-ce-mmu-fault-after", rd32(NV_PFIFO_MMU_FAULT_ID));
+    }
+    for (uint32_t i = 0; i < kCeSize / 4; i++) W(kCmdBase + i * 4, saved[i]);
+    OSSynchronizeIO();
+    bool restoreOk = true;
+    for (uint32_t i = 0; i < kCeSize / 4; i++) if (R(kCmdBase + i * 4) != saved[i]) { restoreOk = false; break; }
+    IOFree(saved, kCeSize);
+
+    setProperty("PS-ce-teardown-ok", teardownOk ? "Yes" : "No");
+    setProperty("PS-ce-restore-ok", restoreOk ? "Yes" : "No");
+    const char *result =
+        !tablesOk ? "strutture non coerenti" :
+        !runlistOk ? "runlist non accettata" :
+        semHost != kCmdPayload ? "canale fermo" :
+        ceFault ? "fault MMU" :
+        (ceIntr & 0x4) || (launchErr & 0xf) ? "errore di lancio" :
+        semCe != kCePayload ? "copy engine non ha risposto" :
+        (match != kCeWords || !srcIntact) ? "copia incompleta" :
+        done ? "copia eseguita" : "esito incerto";
+    setProperty("PS-ce-result", result);
+    PSLOG("copia CE: %s (GP_GET %u, sem host 0x%08x, sem CE 0x%08x, %u us, %u/%u parole; smontaggio %s, ripristino %s)",
+          result, gpGet, semHost, semCe, waitedUs, match, kCeWords, teardownOk ? "ok" : "NO", restoreOk ? "ok" : "NO");
+}
+
+// ===== 0.10.0: funzioni comuni ai Test 15 e 16 (ANALISI_10). Stessa sequenza di ceTest, divisa in passi. =====
+
+static uint64_t nowNs() { uint64_t t, ns; clock_get_uptime(&t); absolutetime_to_nanoseconds(t, &ns); return ns; }
+
+void PascalPost::putK(const char *p, const char *n, uint32_t v) {
+    char k[64]; snprintf(k, sizeof k, "PS-%s-%s", p, n); setProperty(k, v, 32);
+}
+void PascalPost::strK(const char *p, const char *n, const char *s) {
+    char k[64]; snprintf(k, sizeof k, "PS-%s-%s", p, n); setProperty(k, s);
+}
+
+bool PascalPost::vSave(VSave &s) {
+    s.buf = (uint32_t *)IOMalloc(s.size);
+    if (!s.buf) return false;
+    for (uint32_t i = 0; i < s.size / 4; i++) s.buf[i] = vR(s.base + i * 4);
+    return true;
+}
+bool PascalPost::vRestore(VSave &s) {
+    if (!s.buf) return true;
+    for (uint32_t i = 0; i < s.size / 4; i++) vW(s.base + i * 4, s.buf[i]);
+    OSSynchronizeIO();
+    bool ok = true;
+    for (uint32_t i = 0; i < s.size / 4; i++) if (vR(s.base + i * 4) != s.buf[i]) { ok = false; break; }
+    IOFree(s.buf, s.size);
+    s.buf = nullptr;
+    return ok;
+}
+
+// stessi controlli di ceTest: se uno fallisce non si scrive niente
+const char *PascalPost::chPrecheck(bool cmpOk) {
+    uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+    uint64_t vram = (uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20);
+    if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) return "POST non fatto";
+    if (vram != (4ULL << 30)) return "VRAM diversa da 4 GiB";
+    if (rd32(NV_PBUS_BAR1_BLOCK) & 0x80000000u) return "BAR1 non in modo fisico";
+    if (!cmpOk) return "confronto BAR1/PRAMIN non 6/6";
+    if (rd32(NV_PCCSR_INST + kCmdChid * 8) || rd32(NV_PCCSR_CTRL + kCmdChid * 8)) return "canale 0 già in uso";
+    if (rd32(NV_PFIFO_RL_BASE) != 0) return "runlist già caricata";
+    if (!((rd32(NV_PFIFO_RUNQ_MAP + kCmdPbdma * 4) >> kCmdRunl) & 1)) return "PBDMA 2 non serve la runlist 5";
+    if (rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4) & 0xe000) return "PBDMA 2 occupata";
+    if (rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8) & 0x00100000) return "aggiornamento runlist in corso";
+    if (rd32(NV_PFIFO_USERD_BAR1) != 0) return "USERD BAR1 già impostato";
+    if (rd32(NV_PFIFO_RL_BLOCK) & (1u << kCmdRunl)) return "runlist 5 bloccata";
+    if (rd32(NV_PFIFO_INTR) != 0) return "interrupt PFIFO pendenti";
+    if (rd32(NV_PFIFO_MMU_FAULT_ID) != 0) return "fault MMU pendente";
+    if (rd32(NV_PMC_ENABLE) & kCmdEngnPmc) return "LCE2 già acceso";
+    return nullptr;
+}
+
+// una voce da 8 byte di una tabella delle pagine da 4 KiB
+void PascalPost::ptSet(uint32_t pt, uint32_t idx, uint64_t addr, uint32_t flags) {
+    uint64_t pte = (addr >> 4) | flags;
+    vW(pt + idx * 8, (uint32_t)pte);
+    vW(pt + idx * 8 + 4, (uint32_t)(pte >> 32));
+}
+
+// §2: azzera le 15 pagine, tabelle (PD0[8..10] -> PT, PT2, PT3), mappa identica delle strutture,
+// blocco istanza/RAMFC e runlist come cmdTest. Le aree dati le mappa il chiamante.
+void PascalPost::chBuild() {
+    for (uint32_t a = kCmdBase; a < kCmdBase + kChSize; a += 4) vW(a, 0);
+    vW(kCmdPd3, gp100Pde(kCmdPd2));
+    vW(kCmdPd2, gp100Pde(kCmdPd1));
+    vW(kCmdPd1, gp100Pde(kCmdPd0));
+    vW(kCmdPd0 + 8 * 16 + 8, gp100Pde(kCmdPt));      // byte 8-15: tabella da 4 KiB
+    vW(kCmdPd0 + 9 * 16 + 8, gp100Pde(kChPt2));
+    vW(kCmdPd0 + 10 * 16 + 8, gp100Pde(kChPt3));
+    for (uint32_t i = 0; i < kChPages; i++) ptSet(kCmdPt, i, kCmdBase + i * 0x1000, 1);
+    vW(kCmdInst + 0x200, kCmdPd3 | (1u << 10) | (1u << 11));
+    vW(kCmdInst + 0x208, 0xffffffffu);
+    vW(kCmdInst + 0x20c, 0x0001ffffu);
+    static const struct { uint32_t off, val; } ramfc[] = {     // gk104_chan_ramfc_write
+        { 0x08, kCmdUserd }, { 0x0c, 0 }, { 0x10, 0x0000face }, { 0x30, 0xfffff902 },
+        { 0x48, kCmdGpfifo }, { 0x4c, 9u << 16 }, { 0x84, 0x20400000 }, { 0x94, 0x30000fff },
+        { 0x9c, 0x00000100 }, { 0xac, 0x0000001f }, { 0xb8, 0xf8000000 }, { 0xe4, 0 },
+        { 0xe8, kCmdChid }, { 0xf8, 0x10003080 }, { 0xfc, 0x10000010 },
+    };
+    for (const auto &r : ramfc) vW(kCmdInst + r.off, r.val);
+    vW(kCmdRl + 0x0, (1u << 26) | (128u << 18) | (3u << 14) | 0x2000u | kCmdTsg);
+    vW(kCmdRl + 0x4, 0);
+    vW(kCmdRl + 0x8, kCmdChid);
+    vW(kCmdRl + 0xc, kCmdInst >> 12);
+}
+
+// segmento 0: semaphore dell'host da 16 byte (slot 0, con timestamp) e SET_OBJECT sul sottocanale 4
+uint32_t PascalPost::pbSeg0(uint32_t at) {
+    const uint32_t w[] = { pbHdr(0, 0x010, 4), 0, semSlot(0), kHostPayload, 0x2u /* RELEASE, 16 byte */,
+                           pbHdr(kCeSubc, 0x000, 1), kCeClass };
+    for (uint32_t i = 0; i < 7; i++) vW(at + i * 4, w[i]);
+    return 7;
+}
+// una copia del copy engine, a righe da 4 KiB, con semaphore a quattro parole sullo slot indicato
+uint32_t PascalPost::pbCopy(uint32_t at, uint32_t slot, uint32_t src, uint32_t dst, uint32_t lines) {
+    const uint32_t w[] = { pbHdr(kCeSubc, 0x240, 3), 0, semSlot(slot), slotPayload(slot),
+                           pbHdr(kCeSubc, 0x400, 8), 0, src, 0, dst, 0x1000, 0x1000, 0x1000, lines,
+                           pbHdr(kCeSubc, 0x300, 1), kChLaunch4 };
+    for (uint32_t i = 0; i < 15; i++) vW(at + i * 4, w[i]);
+    return 15;
+}
+void PascalPost::gpEntry(uint32_t i, uint32_t seg, uint32_t words) {
+    vW(kCmdGpfifo + i * 8, seg);
+    vW(kCmdGpfifo + i * 8 + 4, words << 10);
+}
+
+// le 15 pagine di strutture identiche viste da PRAMIN
+bool PascalPost::chTablesOk() {
+    praminWindow(kCmdBase);
+    for (uint32_t a = kCmdBase; a < kCmdBase + kChSize; a += 4) if (praminRd(a) != vR(a)) return false;
+    return true;
+}
+
+// §4.3 di ANALISI_09: LCE2 acceso, TLB, USERD, PBDMA 2, bind e start del canale, runlist 5
+bool PascalPost::chStart(const char *p, bool *tlbOk) {
+    mask32(NV_PMC_ENABLE, kCmdEngnPmc, kCmdEngnPmc);
+    putK(p, "pmc-after", rd32(NV_PMC_ENABLE));
+    IODelay(20);
+    bool t = waitReg(NV_MMU_CTRL, 0x00ff0000, true, 2000);
+    wr32(NV_MMU_INV_PDB, (kCmdPd3 >> 12) << 4);
+    wr32(NV_MMU_INV_PDB_HI, 0);
+    wr32(NV_MMU_INV_TRIGGER, 0x80000001);
+    *tlbOk = waitReg(NV_MMU_CTRL, 0x00008000, true, 2000) && t;
+    wr32(NV_PFIFO_USERD_BAR1, 0x10000000u | (kCmdUserd >> 12));
+    mask32(NV_PPBDMA_13C + kCmdPbdma * 0x2000, 0x10000100, 0);
+    wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);
+    wr32(NV_PCCSR_INST + kCmdChid * 8, 0x80000000u | (kCmdInst >> 12));
+    mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x400, 0x400);
+    wr32(NV_PFIFO_RL_BASE, kCmdRl >> 12);
+    wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 2);
+    return waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000);
+}
+
+// kick: GP_PUT = put via BAR1, poi attesa (max 100 ms) di GP_GET = put e degli slot [first, last]
+bool PascalPost::chKick(uint32_t put, uint32_t first, uint32_t last, uint32_t *waitedUs) {
+    vW(kCmdUserd + 0x8c, put);
+    OSSynchronizeIO();
+    (void)vR(kCmdUserd + 0x8c);
+    for (uint32_t t = 0; t <= 100000; t += 10) {
+        bool ok = vR(kCmdUserd + 0x88) == put;
+        for (uint32_t k = first; ok && k <= last; k++) ok = vR(semSlot(k)) == slotPayload(k);
+        if (ok) { *waitedUs = t; return true; }
+        IODelay(10);
+    }
+    *waitedUs = 100000;
+    return false;
+}
+
+uint64_t PascalPost::semTs(uint32_t k) { return (uint64_t)vR(semSlot(k) + 8) | ((uint64_t)vR(semSlot(k) + 12) << 32); }
+
+// tempo tra due slot in ns (0 se mancano) e velocità corrispondente in MB/s (10^6 byte/s)
+void PascalPost::putSpan(const char *p, const char *name, uint32_t a, uint32_t b, uint32_t bytes) {
+    uint64_t ta = semTs(a), tb = semTs(b);
+    uint32_t ns = (vR(semSlot(a)) == slotPayload(a) && vR(semSlot(b)) == slotPayload(b) && tb > ta)
+                  ? (uint32_t)((tb - ta) > 0xffffffffull ? 0xffffffffu : (tb - ta)) : 0;
+    char n[48];
+    snprintf(n, sizeof n, "%s-ns", name); putK(p, n, ns);
+    snprintf(n, sizeof n, "%s-mbs", name); putK(p, n, ns ? (uint32_t)((uint64_t)bytes * 1000ull / ns) : 0);
+}
+
+// diagnosi letta prima dello smontaggio (LCE2 ancora acceso). Restituisce i bit utili per l'esito.
+void PascalPost::chDiag(const char *p, bool started, ChDiag *d) {
+    d->pfifo = rd32(NV_PFIFO_INTR);
+    d->fault = rd32(NV_PFIFO_MMU_FAULT_ID);
+    putK(p, "pfifo-intr", d->pfifo);
+    putK(p, "pbdma-intr", rd32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000));
+    putK(p, "runlist-info", rd32(NV_PFIFO_RL_INFO + kCmdRunl * 8));
+    putK(p, "pbdma-status", rd32(NV_PFIFO_RUNQ_STAT + kCmdPbdma * 4));
+    putK(p, "pccsr-ctrl", rd32(NV_PCCSR_CTRL + kCmdChid * 8));
+    putK(p, "gp-get", vR(kCmdUserd + 0x88));
+    if (started) {
+        char k[48]; snprintf(k, sizeof k, "PS-%s-engn-after", p); engnStatus(k);
+        d->ceIntr = rd32(NV_CE_INTR + kCeRegBase);
+        d->launchErr = rd32(NV_CE_LAUNCHERR + kCeRegBase);
+        putK(p, "ce-intr", d->ceIntr);
+        putK(p, "ce-launcherr", d->launchErr);
+    }
+    putK(p, "mmu-fault", d->fault);
+    if (d->fault) {
+        uint32_t unit = ((d->fault >> kCeFaultUnit) & 1) ? kCeFaultUnit : (uint32_t)__builtin_ctz(d->fault);
+        uint32_t fb = NV_PFIFO_FAULT_INFO + unit * 0x10;
+        char info[96];
+        snprintf(info, sizeof info, "unita %u inst 0x%08x va 0x%08x:%08x tipo 0x%08x",
+                 unit, rd32(fb), rd32(fb + 8), rd32(fb + 4), rd32(fb + 0xc));
+        strK(p, "fault-info", info);
+    }
+    char sl[kChSlots * 9 + 1]; uint32_t pos = 0;
+    for (uint32_t k = 0; k < kChSlots; k++)
+        pos += (uint32_t)snprintf(sl + pos, sizeof sl - pos, "%s%08x", k ? " " : "", vR(semSlot(k)));
+    strK(p, "slots", sl);
+}
+
+// smontaggio come ceTest, comunque sia andata; pulisce solo i bit che il test può aver acceso
+bool PascalPost::chStop(const char *p, uint32_t savedPmc, uint32_t savedUserd) {
+    bool ok = true;
+    mask32(NV_PCCSR_CTRL + kCmdChid * 8, 0x800, 0x800);
+    wr32(NV_PFIFO_PREEMPT, 0x01000000u | kCmdTsg);
+    ok = waitReg(NV_PFIFO_PREEMPT, 0x00100000, false, 100000) && ok;
+    wr32(NV_PFIFO_RL_SUBMIT, (kCmdRunl << 20) | 0);
+    ok = waitReg(NV_PFIFO_RL_INFO + kCmdRunl * 8, 0x00100000, false, 100000) && ok;
+    wr32(NV_PCCSR_INST + kCmdChid * 8, 0);
+    wr32(NV_PFIFO_RL_BASE, 0);
+    wr32(NV_PFIFO_USERD_BAR1, savedUserd);
+    wr32(NV_PPBDMA_INTR + kCmdPbdma * 0x2000, 0xffffffff);
+    ok = ok && rd32(NV_PCCSR_INST + kCmdChid * 8) == 0;
+    uint32_t ci = rd32(NV_CE_INTR + kCeRegBase) & 0x7;
+    if (ci) wr32(NV_CE_INTR + kCeRegBase, ci);
+    mask32(NV_PMC_ENABLE, kCmdEngnPmc, savedPmc & kCmdEngnPmc);
+    putK(p, "pmc-restored", rd32(NV_PMC_ENABLE));
+    ok = ok && rd32(NV_PMC_ENABLE) == savedPmc;
+    uint32_t f = rd32(NV_PFIFO_MMU_FAULT_ID); if (f) wr32(NV_PFIFO_MMU_FAULT_ID, f);
+    uint32_t i = rd32(NV_PFIFO_INTR);         if (i) wr32(NV_PFIFO_INTR, i);
+    putK(p, "pfifo-intr-after", rd32(NV_PFIFO_INTR));
+    putK(p, "mmu-fault-after", rd32(NV_PFIFO_MMU_FAULT_ID));
+    return ok;
+}
+
+static const char *chResult(bool tablesOk, bool runlistOk, bool hostOk, const ChDiag &d, bool ceOk, bool dataOk) {
+    return !tablesOk ? "strutture non coerenti" :
+           !runlistOk ? "runlist non accettata" :
+           !hostOk ? "canale fermo" :
+           d.fault ? "fault MMU" :
+           ((d.ceIntr & 0x4) || (d.launchErr & 0xf)) ? "errore di lancio" :
+           !ceOk ? "copy engine non ha finito" :
+           !dataOk ? "dati diversi" : nullptr;
+}
+
+// ===== Test 15 (ANALISI_10 §3): coda di 5 voci GPFIFO, kick in due tempi, 4 copie da 512 KiB =====
+void PascalPost::qTest(volatile uint8_t *bar1, bool cmpOk) {
+    const char *P = "q";
+    if (!testEnabled("-ppostq")) { if (!fCmdFlag) setProperty("PS-q-enabled", "No"); return; }
+    setProperty("PS-q-enabled", "Yes");
+    fV = (volatile uint32_t *)bar1;
+    const char *fail = chPrecheck(cmpOk);
+    VSave sCh = { kCmdBase, kChSize, nullptr }, sData = { kQSrc, 2 * kQBytes, nullptr };   // sorgente + destinazione contigue
+    uint64_t t0 = nowNs();
+    if (!fail && !(vSave(sCh) && vSave(sData))) fail = "memoria";
+    if (fail) {
+        if (sCh.buf) IOFree(sCh.buf, sCh.size);
+        if (sData.buf) IOFree(sData.buf, sData.size);
+        strK(P, "precheck", fail); strK(P, "result", "non eseguito"); PSLOG("coda: %s", fail);
+        return;
+    }
+    putK(P, "io-save-ms", (uint32_t)((nowNs() - t0) / 1000000));
+    strK(P, "precheck", "ok");
+
+    chBuild();
+    for (uint32_t i = 0; i < 512; i++) { ptSet(kChPt2, i, kQSrc + i * 0x1000, 1); ptSet(kChPt3, i, kQDst + i * 0x1000, 1); }
+    uint32_t w = pbSeg0(kCmdPb);
+    gpEntry(0, kCmdPb, w);
+    for (uint32_t i = 1; i <= kQCopies; i++) {
+        uint32_t seg = kCmdPb + 0x100 * i, off = (i - 1) * kQChunk;
+        gpEntry(i, seg, pbCopy(seg, i, kQSrc + off, kQDst + off, kQChunk / 0x1000));
+    }
+    for (uint32_t j = 0; j < kQBytes / 4; j++) { vW(kQSrc + j * 4, qPat(j)); vW(kQDst + j * 4, kFill); }
+    OSSynchronizeIO();
+    (void)vR(kQDst + kQBytes - 4);
+    bool tablesOk = chTablesOk();
+    strK(P, "tables-ok", tablesOk ? "Yes" : "No");
+
+    bool runlistOk = false, tlbOk = false, k1 = false, k2 = false;
+    uint32_t w1 = 0, w2 = 0;
+    uint32_t savedUserd = rd32(NV_PFIFO_USERD_BAR1), savedPmc = rd32(NV_PMC_ENABLE);
+    putK(P, "pmc-before", savedPmc);
+    if (tablesOk) {
+        runlistOk = chStart(P, &tlbOk);
+        if (runlistOk) k1 = chKick(3, 0, 2, &w1);            // voci 0-2: avvio + copie 1 e 2
+        if (k1) k2 = chKick(5, 3, 4, &w2);                    // voci 3-4: copie 3 e 4
+    }
+    strK(P, "tlb-ok", tlbOk ? "Yes" : "No");
+    strK(P, "runlist-ok", runlistOk ? "Yes" : "No");
+    strK(P, "kick1-ok", k1 ? "Yes" : "No");
+    strK(P, "kick2-ok", k2 ? "Yes" : "No");
+    putK(P, "kick1-us", w1); putK(P, "kick2-us", w2);
+    ChDiag d = {};
+    chDiag(P, tablesOk, &d);
+    bool hostOk = vR(semSlot(0)) == kHostPayload;       // prima del ripristino della VRAM
+    putSpan(P, "copy1", 0, 1, kQChunk);    // con l'avvio del copy engine
+    putSpan(P, "copy2", 1, 2, kQChunk);    // copia consecutiva nella coda
+    putSpan(P, "copy4", 3, 4, kQChunk);    // copia consecutiva dopo il secondo kick
+
+    t0 = nowNs();
+    uint32_t match = 0, firstBad = kNoError, badValue = 0;
+    bool srcIntact = true;
+    for (uint32_t j = 0; j < kQBytes / 4; j++) {
+        uint32_t got = vR(kQDst + j * 4);
+        if (got == qPat(j)) match++; else if (firstBad == kNoError) { firstBad = j; badValue = got; }
+        if (srcIntact && vR(kQSrc + j * 4) != qPat(j)) srcIntact = false;
+    }
+    putK(P, "io-verify-ms", (uint32_t)((nowNs() - t0) / 1000000));
+    putK(P, "match-words", match); putK(P, "first-bad", firstBad); putK(P, "bad-value", badValue);
+    strK(P, "src-intact", srcIntact ? "Yes" : "No");
+
+    bool teardownOk = tablesOk ? chStop(P, savedPmc, savedUserd) : true;
+    bool restoreOk = vRestore(sData);
+    restoreOk = vRestore(sCh) && restoreOk;
+    strK(P, "teardown-ok", teardownOk ? "Yes" : "No");
+    strK(P, "restore-ok", restoreOk ? "Yes" : "No");
+    const char *r = chResult(tablesOk, runlistOk, hostOk, d, k1 && k2, match == kQBytes / 4 && srcIntact);
+    strK(P, "result", r ? r : "coda eseguita");
+    PSLOG("coda: %s (kick %s/%s, %u/%u parole; smontaggio %s, ripristino %s)", r ? r : "coda eseguita",
+          k1 ? "ok" : "NO", k2 ? "ok" : "NO", match, kQBytes / 4, teardownOk ? "ok" : "NO", restoreOk ? "ok" : "NO");
+}
+
+// ===== Test 16 (ANALISI_10 §4): RAM del Mac -> VRAM -> RAM del Mac, 512 KiB per verso =====
+void PascalPost::sysTest(volatile uint8_t *bar1, bool cmpOk) {
+    const char *P = "sys";
+    if (!testEnabled("-ppostsys")) { if (!fCmdFlag) setProperty("PS-sys-enabled", "No"); return; }
+    setProperty("PS-sys-enabled", "Yes");
+    fV = (volatile uint32_t *)bar1;
+    const char *fail = chPrecheck(cmpOk);
+    if (!fail && !(fPci->configRead16(kIOPCIConfigCommand) & 0x4)) fail = "bus master spento";
+
+    // buffer di 1 MiB nella RAM, contiguo e sotto i 4 GiB; indirizzo per la GPU da IODMACommand
+    IOBufferMemoryDescriptor *hb = nullptr;
+    IODMACommand *dma = nullptr;
+    uint64_t bus = 0;
+    if (!fail) {
+        hb = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+                 kIODirectionInOut | kIOMemoryPhysicallyContiguous, kSysBuf, 0x00000000FFFFF000ULL);
+        if (!hb || hb->prepare() != kIOReturnSuccess) { fail = "buffer RAM"; OSSafeReleaseNULL(hb); }
+    }
+    if (!fail) {
+        dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0, IODMACommand::kMapped, 0, 4096);
+        IODMACommand::Segment64 seg = {};
+        UInt32 n = 1; UInt64 off = 0;
+        if (!dma || dma->setMemoryDescriptor(hb) != kIOReturnSuccess ||
+            dma->genIOVMSegments(&off, &seg, &n) != kIOReturnSuccess) fail = "IODMACommand";
+        else if (n != 1 || seg.fLength != kSysBuf || (seg.fIOVMAddr & 0xfff) || seg.fIOVMAddr + kSysBuf > (1ULL << 32))
+            fail = "buffer non contiguo";
+        else bus = seg.fIOVMAddr;
+    }
+    VSave sCh = { kCmdBase, kChSize, nullptr }, sV = { kSysV, kSysHalf, nullptr };
+    if (!fail && !(vSave(sCh) && vSave(sV))) fail = "memoria";
+    if (fail) {
+        if (sCh.buf) IOFree(sCh.buf, sCh.size);
+        if (sV.buf) IOFree(sV.buf, sV.size);
+        if (dma) { dma->clearMemoryDescriptor(); dma->release(); }
+        if (hb) { hb->complete(); hb->release(); }
+        strK(P, "precheck", fail); strK(P, "result", "non eseguito"); PSLOG("RAM<->VRAM: %s", fail);
+        return;
+    }
+    strK(P, "precheck", "ok");
+    putK(P, "bus-addr", (uint32_t)bus);
+    volatile uint32_t *h = (volatile uint32_t *)hb->getBytesNoCopy();
+    const uint32_t half = kSysHalf / 4;
+    for (uint32_t j = 0; j < half; j++) { h[j] = qPat(j); h[half + j] = kFill; }
+
+    chBuild();
+    for (uint32_t k = 0; k < kSysBuf / 0x1000; k++) ptSet(kCmdPt, 256 + k, bus + (uint64_t)k * 0x1000, kPteSys);
+    for (uint32_t i = 0; i < kSysHalf / 0x1000; i++) ptSet(kChPt2, i, kSysV + i * 0x1000, 1);
+    for (uint32_t j = 0; j < half; j++) vW(kSysV + j * 4, kFill);
+    uint32_t w = pbSeg0(kCmdPb);
+    gpEntry(0, kCmdPb, w);
+    gpEntry(1, kCmdPb + 0x100, pbCopy(kCmdPb + 0x100, 1, kSysVaH0, kSysV, kSysHalf / 0x1000));   // RAM -> VRAM
+    gpEntry(2, kCmdPb + 0x200, pbCopy(kCmdPb + 0x200, 2, kSysV, kSysVaH1, kSysHalf / 0x1000));   // VRAM -> RAM
+    OSSynchronizeIO();
+    (void)vR(kSysV + kSysHalf - 4);
+    bool tablesOk = chTablesOk();
+    // la prima PTE di sistema riletta da PRAMIN deve puntare al nostro buffer
+    bool pteOk = praminRd(kCmdPt + 256 * 8) == (uint32_t)((bus >> 4) | kPteSys) && praminRd(kCmdPt + 256 * 8 + 4) == 0;
+    tablesOk = tablesOk && pteOk;
+    strK(P, "tables-ok", tablesOk ? "Yes" : "No");
+
+    bool runlistOk = false, tlbOk = false, k1 = false;
+    uint32_t w1 = 0;
+    uint32_t savedUserd = rd32(NV_PFIFO_USERD_BAR1), savedPmc = rd32(NV_PMC_ENABLE);
+    putK(P, "pmc-before", savedPmc);
+    if (tablesOk) {
+        runlistOk = chStart(P, &tlbOk);
+        if (runlistOk) k1 = chKick(3, 0, 2, &w1);
+    }
+    strK(P, "tlb-ok", tlbOk ? "Yes" : "No");
+    strK(P, "runlist-ok", runlistOk ? "Yes" : "No");
+    strK(P, "kick-ok", k1 ? "Yes" : "No");
+    putK(P, "kick-us", w1);
+    ChDiag d = {};
+    chDiag(P, tablesOk, &d);
+    putSpan(P, "to-vram", 0, 1, kSysHalf);     // con l'avvio del copy engine
+    putSpan(P, "to-ram", 1, 2, kSysHalf);
+    bool hostOk = vR(semSlot(0)) == kHostPayload;
+
+    uint32_t vMatch = 0, hMatch = 0, firstBad = kNoError;
+    bool h0Intact = true;
+    for (uint32_t j = 0; j < half; j++) {
+        if (vR(kSysV + j * 4) == qPat(j)) vMatch++; else if (firstBad == kNoError) firstBad = j;
+        if (h[half + j] == qPat(j)) hMatch++;
+        if (h[j] != qPat(j)) h0Intact = false;
+    }
+    putK(P, "vram-match-words", vMatch); putK(P, "ram-match-words", hMatch); putK(P, "first-bad", firstBad);
+    strK(P, "src-intact", h0Intact ? "Yes" : "No");
+
+    bool teardownOk = tablesOk ? chStop(P, savedPmc, savedUserd) : true;
+    bool restoreOk = vRestore(sV);
+    restoreOk = vRestore(sCh) && restoreOk;
+    dma->clearMemoryDescriptor(); dma->release();
+    hb->complete(); hb->release();                   // il buffer si libera solo a canale smontato
+    strK(P, "teardown-ok", teardownOk ? "Yes" : "No");
+    strK(P, "restore-ok", restoreOk ? "Yes" : "No");
+    const char *r = chResult(tablesOk, runlistOk, hostOk, d, k1, vMatch == half && hMatch == half && h0Intact);
+    strK(P, "result", r ? r : "copie eseguite");
+    PSLOG("RAM<->VRAM: %s (VRAM %u/%u, RAM %u/%u; smontaggio %s, ripristino %s)", r ? r : "copie eseguite",
+          vMatch, half, hMatch, half, teardownOk ? "ok" : "NO", restoreOk ? "ok" : "NO");
+}
+
+// ===== Test 17 (ANALISI_12): ricognizione di SEC2 e del GR, senza firmware =====
+// Scritture: bit 12 (GR) e 14 (SEC2) di PMC_ENABLE, rimessi com'erano; selettore d'indice di 0x100cd0/0x100cd4,
+// rimesso com'era. Tutto il resto sono letture.
+static constexpr uint32_t kGrPmc   = 1u << 12;     // PTOP (Test 11): GR reset 12
+static constexpr uint32_t kSec2Pmc = 1u << 14;     // PTOP (Test 11): SEC2 reset 14
+static constexpr uint32_t NV_SEC2  = 0x087000, NV_FECS = 0x409000, NV_GPCCS = 0x41a000;
+static constexpr uint32_t NV_PFB_VPR_INFO = 0x100cd0, NV_PFB_WPR_INFO = 0x100cd4;
+
+void PascalPost::grRecon() {
+    const char *P = "gr";
+    if (!testEnabled("-ppostgr")) { if (!fCmdFlag) setProperty("PS-gr-enabled", "No"); return; }
+    setProperty("PS-gr-enabled", "Yes");
+    const char *fail = nullptr;
+    uint32_t pmc = rd32(NV_PMC_ENABLE);
+    if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
+    else if (pmc & (kGrPmc | kSec2Pmc)) fail = "GR o SEC2 già accesi";
+    else if (rd32(NV_PFIFO_INTR) != 0) fail = "interrupt PFIFO pendenti";
+    if (fail) { strK(P, "precheck", fail); strK(P, "result", "non eseguito"); PSLOG("ricognizione GR: %s", fail); return; }
+    strK(P, "precheck", "ok");
+    putK(P, "pmc-before", pmc);
+
+    // §2.2 accensione di GR e SEC2
+    mask32(NV_PMC_ENABLE, kGrPmc | kSec2Pmc, kGrPmc | kSec2Pmc);
+    (void)rd32(NV_PMC_ENABLE);
+    IODelay(20);
+    putK(P, "pmc-after", rd32(NV_PMC_ENABLE));
+
+    // §1.1 firma: registro di debug di SEC2 (gm200_flcn_fw_signature, gp102_sec2_flcn.debug = 0x408)
+    uint32_t dbg = rd32(NV_SEC2 + 0x408);
+    putK(P, "sec2-debug", dbg);
+    strK(P, "signature", (dbg & 0xfff00000u) == 0xbad00000u ? "illeggibile" : (dbg & 0x00100000) ? "debug" : "produzione");
+
+    // §1.2 stato dei falcon
+    static const struct { const char *name; uint32_t base; } fl[] = {
+        { "SEC2", NV_SEC2 }, { "FECS", NV_FECS }, { "GPCCS", NV_GPCCS }, { "PMU", PMU },
+    };
+    static const uint32_t regs[] = { 0x100, 0x108, 0x12c, 0x240, 0x040, 0x044 };   // CPUCTL HWCFG HWCFG1 SCTL MBOX0 MBOX1
+    char buf[400]; uint32_t pos = 0;
+    for (const auto &f : fl) {
+        pos += (uint32_t)snprintf(buf + pos, sizeof buf - pos, "%s%s", pos ? " | " : "", f.name);
+        for (uint32_t r : regs) pos += (uint32_t)snprintf(buf + pos, sizeof buf - pos, " %08x", rd32(f.base + r));
+        if (pos >= sizeof buf) break;
+    }
+    strK(P, "falcons", buf);
+    // dimensioni IMEM/DMEM (HWCFG: bit 8:0 e 17:9, blocchi da 256 byte), come nouveau nvkm_falcon_oneinit
+    pos = 0;
+    for (const auto &f : fl) {
+        uint32_t h = rd32(f.base + 0x108);
+        pos += (uint32_t)snprintf(buf + pos, sizeof buf - pos, "%s%s imem %u dmem %u", pos ? ", " : "", f.name,
+                                  (h & 0x1ff) << 8, ((h >> 9) & 0x1ff) << 8);
+    }
+    strK(P, "falcon-mem", buf);
+
+    // §1.3 code di SEC2 (gp102_sec2_flcn: cmdq 0xa00/0xa04, msgq 0xa30/0xa34)
+    snprintf(buf, sizeof buf, "cmdq %08x %08x msgq %08x %08x", rd32(NV_SEC2 + 0xa00), rd32(NV_SEC2 + 0xa04),
+             rd32(NV_SEC2 + 0xa30), rd32(NV_SEC2 + 0xa34));
+    strK(P, "sec2-queues", buf);
+
+    // §1.4 topologia (gf100_gr_oneinit: 0x409604, GPC_UNIT(i, 0x2608))
+    uint32_t r604 = rd32(0x409604);
+    putK(P, "409604", r604);
+    putK(P, "gpc-nr", r604 & 0x1f);
+    putK(P, "rop-nr", (r604 >> 16) & 0x1f);
+    snprintf(buf, sizeof buf, "%08x %08x", rd32(0x500000 + 0x2608), rd32(0x508000 + 0x2608));
+    strK(P, "tpc", buf);
+
+    // §1.5 VPR e WPR: selettore d'indice nei bit bassi, rimesso com'era alla fine
+    uint32_t vprSaved = rd32(NV_PFB_VPR_INFO), wprSaved = rd32(NV_PFB_WPR_INFO);
+    wr32(NV_PFB_VPR_INFO, 0x2);                                // gp102_fb_vpr_scrub_required
+    bool scrub = (rd32(NV_PFB_VPR_INFO) & 0x10) != 0;
+    strK(P, "vpr-scrub", scrub ? "Yes" : "No");
+    char v[120], w[120]; uint32_t pv = 0, pw = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        wr32(NV_PFB_VPR_INFO, i); pv += (uint32_t)snprintf(v + pv, sizeof v - pv, "%s%08x", i ? " " : "", rd32(NV_PFB_VPR_INFO));
+        wr32(NV_PFB_WPR_INFO, i); pw += (uint32_t)snprintf(w + pw, sizeof w - pw, "%s%08x", i ? " " : "", rd32(NV_PFB_WPR_INFO));
+    }
+    wr32(NV_PFB_VPR_INFO, vprSaved);
+    wr32(NV_PFB_WPR_INFO, wprSaved);
+    strK(P, "vpr-info", v);
+    strK(P, "wpr-info", w);
+    putK(P, "vpr-wpr-restored-ok", rd32(NV_PFB_VPR_INFO) == vprSaved && rd32(NV_PFB_WPR_INFO) == wprSaved);
+
+    // §2.5 GR e SEC2 di nuovo in reset
+    mask32(NV_PMC_ENABLE, kGrPmc | kSec2Pmc, pmc & (kGrPmc | kSec2Pmc));
+    uint32_t after = rd32(NV_PMC_ENABLE);
+    putK(P, "pmc-restored", after);
+    const char *r = after != pmc ? "PMC_ENABLE non ripristinato" : "ricognizione eseguita";
+    strK(P, "result", r);
+    PSLOG("ricognizione GR: %s (firma %s, GPC %u, VPR scrub %s)", r,
+          (dbg & 0x00100000) ? "debug" : "produzione", r604 & 0x1f, scrub ? "si" : "no");
+}
+
+// ===== Test 18 (ANALISI_13): scrubber della VPR, firmware HS NVIDIA sul falcon NVDEC =====
+// Come nouveau gp102_fb_vpr_scrub -> nvkm_falcon_fw_boot(gm200_flcn_fw) su gm107_nvdec_flcn.
+#include "fw_scrubber_01.h"
+static constexpr uint32_t NV_NVDEC  = 0x084000;    // PTOP (Test 11)
+static constexpr uint32_t kNvdecPmc = 1u << 15;    // PTOP: NVDEC reset 15
+static constexpr uint32_t kScrubImg = 0xd00;       // immagine (ANALISI_13 §1)
+
+static uint32_t le32(const uint8_t *b, uint32_t off) {
+    return (uint32_t)b[off] | ((uint32_t)b[off + 1] << 8) | ((uint32_t)b[off + 2] << 16) | ((uint32_t)b[off + 3] << 24);
+}
+
+void PascalPost::vprInfo(const char *key) {
+    char v[64]; uint32_t pv = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        wr32(NV_PFB_VPR_INFO, i);
+        pv += (uint32_t)snprintf(v + pv, sizeof v - pv, "%s%08x", i ? " " : "", rd32(NV_PFB_VPR_INFO));
+    }
+    setProperty(key, v);
+}
+
+bool PascalPost::vprScrubRequired() {     // gp102_fb_vpr_scrub_required
+    wr32(NV_PFB_VPR_INFO, 0x2);
+    return (rd32(NV_PFB_VPR_INFO) & 0x10) != 0;
+}
+
+void PascalPost::scrubTest() {
+    const char *P = "scrub";
+    if (!testEnabled("-ppostscrub")) { if (!fCmdFlag) setProperty("PS-scrub-enabled", "No"); return; }
+    setProperty("PS-scrub-enabled", "Yes");
+    const uint8_t *fw = kFwScrubber;
+    const char *fail = nullptr;
+    uint32_t pmc = rd32(NV_PMC_ENABLE), vprSaved = rd32(NV_PFB_VPR_INFO);
+
+    // §1 intestazioni del file (nvkm_falcon_fw_ctor_hs), con i valori attesi di ANALISI_13
+    uint32_t hdrOff = 0, dataOff = 0, sigProd = 0, loc = 0;
+    if (kFwScrubberLen != 3840 || le32(fw, 0) != 0x000010de) fail = "firmware inatteso";
+    else {
+        hdrOff = le32(fw, 12); dataOff = le32(fw, 16);
+        uint32_t dataSize = le32(fw, 20);
+        uint32_t sigProdOff = le32(fw, hdrOff + 8), sigProdSize = le32(fw, hdrOff + 12);
+        uint32_t pLoc = le32(fw, hdrOff + 16), pSig = le32(fw, hdrOff + 20), lh = le32(fw, hdrOff + 24);
+        if (hdrOff != 0x100 || dataOff != 0x200 || dataSize != kScrubImg || sigProdSize != 16 ||
+            pLoc + 4 > kFwScrubberLen || pSig + 4 > kFwScrubberLen || lh + 32 > kFwScrubberLen) fail = "intestazione inattesa";
+        else {
+            loc = le32(fw, pLoc);
+            sigProd = sigProdOff + le32(fw, pSig);
+            // load header: non_sec 0/0x100, data 0xc00/0x100, 1 app 0x100/0xb00
+            if (loc != 0xc00 || sigProd + 16 > kFwScrubberLen || le32(fw, lh) != 0 || le32(fw, lh + 4) != 0x100 ||
+                le32(fw, lh + 8) != 0xc00 || le32(fw, lh + 12) != 0x100 || le32(fw, lh + 16) != 1 ||
+                le32(fw, lh + 20) != 0x100 || le32(fw, lh + 24) != 0xb00) fail = "load header inatteso";
+        }
+    }
+    if (!fail && !(rd32(NV_DEVINIT_STATUS) & 0x2)) fail = "POST non fatto";
+    if (!fail && (pmc & kNvdecPmc)) fail = "NVDEC già acceso";
+    bool required = !fail && vprScrubRequired();
+    if (!fail && !required) fail = "scrub non richiesto";
+    if (fail) {
+        wr32(NV_PFB_VPR_INFO, vprSaved);
+        strK(P, "precheck", fail); strK(P, "result", "non eseguito"); PSLOG("scrubber: %s", fail);
+        return;
+    }
+    vprInfo("PS-scrub-vpr-before");
+
+    // immagine con la firma di produzione al posto giusto (nvkm_falcon_fw_patch, Test 17: produzione)
+    uint8_t img[kScrubImg];
+    for (uint32_t i = 0; i < kScrubImg; i++) img[i] = fw[dataOff + i];
+    for (uint32_t i = 0; i < 16; i++) img[loc + i] = fw[sigProd + i];
+
+    // §3.2 reset del falcon: NVDEC era spento (PMC bit 15 = 0), quindi basta accenderlo
+    mask32(NV_PMC_ENABLE, kNvdecPmc, kNvdecPmc);
+    (void)rd32(NV_PMC_ENABLE);
+    bool memOk = waitReg(NV_NVDEC + 0x10c, 0x6, false, 10000);   // gm200_flcn_reset_wait_mem_scrubbing
+    wr32(NV_NVDEC + 0x084, rd32(NV_PMC_BOOT_0));
+    uint32_t dbg = rd32(NV_NVDEC + 0xd00), hw = rd32(NV_NVDEC + 0x108);
+    putK(P, "nvdec-debug", dbg);
+    putK(P, "hwcfg", hw);
+    strK(P, "signature", (dbg & 0x00100000) ? "debug" : "produzione");
+    if (!memOk) fail = "scrubbing della memoria del falcon non finito";
+    else if (dbg & 0x00100000) fail = "falcon di debug: servirebbe l'altra firma";
+    else if (((hw & 0x1ff) << 8) < 0xc00 || ((hw >> 9) & 0x1ff) << 8 < 0x100) fail = "IMEM/DMEM troppo piccole";
+
+    bool loadOk = false, halted = false;
+    uint32_t mbox0 = 0, mbox1 = 0, ms = 0, secMatch = 0;
+    if (!fail) {
+        strK(P, "precheck", "ok");
+        // §3.3 caricamento PIO (gm200_flcn_fw_load senza blocco istanza)
+        mask32(NV_NVDEC + 0x624, 0x80, 0x80);
+        wr32(NV_NVDEC + 0x10c, 0);
+        wr32(NV_NVDEC + 0x180, (1u << 24) | 0x000);                       // IMEM non sicura
+        wr32(NV_NVDEC + 0x188, 0);
+        for (uint32_t i = 0; i < 0x100; i += 4) wr32(NV_NVDEC + 0x184, le32(img, i));
+        wr32(NV_NVDEC + 0x180, (1u << 28) | (1u << 24) | 0x100);          // IMEM sicura
+        for (uint32_t b = 0; b < 11; b++) {
+            wr32(NV_NVDEC + 0x188, 1 + b);
+            for (uint32_t i = 0; i < 0x100; i += 4) wr32(NV_NVDEC + 0x184, le32(img, 0x100 + b * 0x100 + i));
+        }
+        wr32(NV_NVDEC + 0x1c0, (1u << 24) | 0x000);                       // DMEM (firma nei primi 16 byte)
+        for (uint32_t i = 0; i < 0x100; i += 4) wr32(NV_NVDEC + 0x1c4, le32(img, 0xc00 + i));
+        // §3.4 rilettura (bit 25 = lettura con auto-incremento): IMEM non sicura e DMEM devono coincidere;
+        // la parte sicura può non essere leggibile, se ne pubblica solo il conteggio
+        loadOk = true;
+        wr32(NV_NVDEC + 0x180, (1u << 25) | 0x000);
+        for (uint32_t i = 0; i < 0x100; i += 4) if (rd32(NV_NVDEC + 0x184) != le32(img, i)) loadOk = false;
+        wr32(NV_NVDEC + 0x180, (1u << 25) | 0x100);
+        for (uint32_t i = 0; i < 0xb00; i += 4) if (rd32(NV_NVDEC + 0x184) == le32(img, 0x100 + i)) secMatch++;
+        wr32(NV_NVDEC + 0x1c0, (1u << 25) | 0x000);
+        for (uint32_t i = 0; i < 0x100; i += 4) if (rd32(NV_NVDEC + 0x1c4) != le32(img, 0xc00 + i)) loadOk = false;
+        strK(P, "load-verify", loadOk ? "Yes" : "No");
+        putK(P, "sec-words-readback", secMatch);
+        if (!loadOk) fail = "rilettura diversa";
+    }
+    if (!fail) {
+        // §3.5 avvio (gm200_flcn_fw_boot): mailbox 0xcafebeef, BOOTVEC 0, STARTCPU; attesa HALTED (max 5 s)
+        wr32(NV_NVDEC + 0x040, 0xcafebeef);
+        wr32(NV_NVDEC + 0x104, 0);
+        wr32(NV_NVDEC + 0x100, 0x2);
+        uint64_t t0 = nowNs();
+        for (uint32_t t = 0; t < 50000; t++) {
+            if (rd32(NV_NVDEC + 0x100) & 0x10) { halted = true; break; }
+            IODelay(100);
+        }
+        ms = (uint32_t)((nowNs() - t0) / 1000000);
+        mbox0 = rd32(NV_NVDEC + 0x040);
+        mbox1 = rd32(NV_NVDEC + 0x044);
+        putK(P, "ms", ms);
+        strK(P, "halted", halted ? "Yes" : "No");
+        putK(P, "mbox0", mbox0);
+        putK(P, "mbox1", mbox1);
+        putK(P, "cpuctl", rd32(NV_NVDEC + 0x100));
+        putK(P, "sctl", rd32(NV_NVDEC + 0x240));
+    } else {
+        strK(P, "precheck", fail);
+    }
+
+    // §3.6 esito sulla VPR, poi §3.7 NVDEC di nuovo spento e registri come prima
+    bool still = vprScrubRequired();
+    strK(P, "still-required", still ? "Yes" : "No");
+    vprInfo("PS-scrub-vpr-after");
+    wr32(NV_PFB_VPR_INFO, vprSaved);
+    mask32(NV_NVDEC + 0x048, 0x3, 0);
+    wr32(NV_NVDEC + 0x014, 0xffffffff);
+    mask32(NV_PMC_ENABLE, kNvdecPmc, pmc & kNvdecPmc);
+    uint32_t after = rd32(NV_PMC_ENABLE);
+    putK(P, "pmc-restored", after);
+
+    const char *r = fail ? "non eseguito" :
+                    !halted ? "falcon non fermato" :
+                    mbox0 != 0 ? "mailbox errata" :
+                    still ? "VPR ancora bloccata" : "VPR sbloccata";
+    strK(P, "result", r);
+    PSLOG("scrubber: %s (%u ms, mbox 0x%08x 0x%08x, VPR %s, PMC 0x%08x)", fail ? fail : r, ms, mbox0, mbox1,
+          still ? "bloccata" : "libera", after);
+}
+
+void PascalPost::probeBar1() {
+    static constexpr uint32_t kSampleBytes = kSampleWords * 4;
+    reportBarBinds();
+
+    fBar1 = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress1, kIOMapInhibitCache);
+    if (!fBar1) {
+        setProperty("PS-cmp-result", "map BAR1 fallito");
+        PSLOG("BAR1: mapping non riuscito; nessuna lettura eseguita");
+        return;
+    }
+    uint64_t length = fBar1->getLength();
+    put32("PS-bar1-length-mb", (uint32_t)(length >> 20));
+    if (length < 32 * 1024 * 1024 || length > UINT32_MAX || !fBar1->getVirtualAddress() ||
+        fBar0Len < NV_PRAMIN + kPraminSize) {
+        setProperty("PS-cmp-result", "range non valido");
+        PSLOG("BAR1 %llu byte, BAR0 %u byte: intervalli non validi", (unsigned long long)length, fBar0Len);
+        OSSafeReleaseNULL(fBar1);
+        return;
+    }
+
+    // gli stessi sei offset del Test 8; ognuno sta dentro una finestra PRAMIN da 1 MiB
+    uint32_t len = (uint32_t)length;
+    uint32_t offsets[] = { 0, 4 * 1024, 1 * 1024 * 1024, 16 * 1024 * 1024,
+                           (len / 2) & ~0x3u, (len - kSampleBytes) & ~0x3u };
+    const uint32_t count = sizeof(offsets) / sizeof(offsets[0]);
+    for (uint32_t i = 0; i < count; i++) {
+        if (offsets[i] > len - kSampleBytes || (offsets[i] & (kPraminSize - 1)) + kSampleBytes > kPraminSize) {
+            setProperty("PS-cmp-result", "offset non valido");
+            OSSafeReleaseNULL(fBar1);
+            return;
+        }
+    }
+
+    volatile const uint8_t *bar1 = (volatile const uint8_t *)fBar1->getVirtualAddress();
+    uint32_t savedWindow = rd32(NV_PBUS_BAR0_WINDOW);
+    uint32_t matches = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        compareSample(i, offsets[i], bar1);
+        char key[32];
+        snprintf(key, sizeof key, "PS-cmp-%u-match", i);
+        OSString *m = OSDynamicCast(OSString, getProperty(key));
+        if (m && m->isEqualTo("Yes")) matches++;
+    }
+    writeTest((volatile uint8_t *)bar1, matches == count);
+    cmdTest((volatile uint8_t *)bar1, matches == count);
+    ceTest((volatile uint8_t *)bar1, matches == count);
+    qTest((volatile uint8_t *)bar1, matches == count);
+    sysTest((volatile uint8_t *)bar1, matches == count);
+    wr32(NV_PBUS_BAR0_WINDOW, savedWindow);
+    uint32_t restored = rd32(NV_PBUS_BAR0_WINDOW);
+
+    put32("PS-cmp-count", count); put32("PS-cmp-matches", matches);
+    put32("PS-bar0-window-restored", restored);
+    setProperty("PS-bar0-window-restore-ok", restored == savedWindow ? "Yes" : "No");
+    setProperty("PS-cmp-result", matches == count ? "BAR1 = VRAM fisica" : (matches ? "parziale" : "nessuna corrispondenza"));
+    PSLOG("confronto BAR1/PRAMIN: %u su %u uguali; finestra 0x1700 ripristinata a 0x%08x (%s)",
+          matches, count, restored, restored == savedWindow ? "ok" : "DIVERSA");
+    OSSafeReleaseNULL(fBar1);
+}
+
+// ===== 0.14.0 (ANALISI_15, fase 2): firmware caricati da pascalctl e reset della GPU senza riavvio =====
+#include "sha256_01.h"
+#include "fw_table_01.h"     // generato da build_14.sh da firmware/SHA256_01.txt: kFwTable[kFwCount]
+static constexpr uint32_t kFwMaxSize = 256 * 1024;
+
+// il file viene accettato solo se dimensione e SHA-256 coincidono con una voce della tabella
+IOReturn PascalPost::fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut) {
+    if (!data || !len || len > kFwMaxSize) return kIOReturnBadArgument;
+    Sha256 s; uint8_t h[32];
+    sha256Init(&s); sha256Update(&s, data, len); sha256Final(&s, h);
+    for (uint32_t i = 0; i < kFwCount; i++) {
+        if (kFwTable[i].size != len) continue;
+        bool same = true;
+        for (int b = 0; b < 32; b++) if (kFwTable[i].sha[b] != h[b]) { same = false; break; }
+        if (!same) continue;
+        OSData *d = OSData::withBytes(data, len);
+        if (!d) return kIOReturnNoMemory;
+        IOLockLock(fCmdLock);
+        OSSafeReleaseNULL(fFw[i]);
+        fFw[i] = d;
+        IOLockUnlock(fCmdLock);
+        *slotOut = i;
+        PSLOG("pascalctl: firmware %s caricato (%u byte, slot %u)", kFwTable[i].name, len, i);
+        return kIOReturnSuccess;
+    }
+    PSLOG("pascalctl: firmware rifiutato (%u byte, hash sconosciuto)", len);
+    return kIOReturnNotPermitted;
+}
+
+uint64_t PascalPost::fwMask() const {
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < kFwCount; i++) if (fFw[i]) m |= 1ull << i;
+    return m;
+}
+
+// ANALISI_15 §2: DGPU._OFF / _ON (SSDT di test, _HID DGPU1000), stato PCI salvato e ripristinato, nuovo POST
+IOReturn PascalPost::resetGpu() {
+    const char *P = "reset";
+    if (!fCmdLock || !IOLockTryLock(fCmdLock)) return kIOReturnBusy;
+    uint64_t t0 = nowNs();
+    fResetCount++;
+    putK(P, "seq", fResetCount);
+    IOACPIPlatformDevice *acpi = nullptr;
+    OSDictionary *match = IOService::nameMatching("DGPU1000");
+    if (match) {
+        IOService *svc = IOService::waitForMatchingService(match, 1000000000ULL);   // 1 s, non consuma match
+        match->release();
+        if (svc) { acpi = OSDynamicCast(IOACPIPlatformDevice, svc); if (acpi) acpi->retain(); svc->release(); }
+    }
+    const char *fail = nullptr;
+    if (!acpi) fail = "dispositivo ACPI DGPU1000 non trovato";
+    else if (!fRom) fail = "VBIOS non in memoria";
+    if (fail) {
+        strK(P, "result", fail); OSSafeReleaseNULL(acpi); IOLockUnlock(fCmdLock);
+        PSLOG("reset: %s", fail);
+        return kIOReturnNotReady;
+    }
+    putK(P, "post-before", fMmio ? ((rd32(NV_DEVINIT_STATUS) >> 1) & 1) : 0);
+
+    // §2.2 stato PCI salvato, poi il kext smette di usare la GPU
+    IOReturn rSave = fPci->saveDeviceState();
+    fMmio = nullptr; fBar0Len = 0;
+    OSSafeReleaseNULL(fBar1);
+    OSSafeReleaseNULL(fBar0);
+    // §2.3-2.4 spegnimento e riaccensione
+    IOReturn rOff = acpi->evaluateObject("_OFF");
+    IOSleep(200);
+    uint32_t idOff = fPci->configRead32(0);
+    IOReturn rOn = acpi->evaluateObject("_ON");
+    IOSleep(200);
+    // §2.5 configurazione PCI di nuovo al suo posto
+    IOReturn rRestore = fPci->restoreDeviceState();
+    fPci->setMemoryEnable(true);
+    fPci->setBusMasterEnable(true);
+    uint32_t idOn = fPci->configRead32(0);
+    acpi->release();
+    putK(P, "acpi-off", (uint32_t)rOff); putK(P, "acpi-on", (uint32_t)rOn);
+    putK(P, "pci-save", (uint32_t)rSave); putK(P, "pci-restore", (uint32_t)rRestore);
+    putK(P, "pci-id-off", idOff); putK(P, "pci-id-on", idOn);
+
+    const char *r = nullptr;
+    if (idOn != 0x1c8d10de) { fGone = true; r = "GPU non tornata"; }
+    else {
+        // §2.6 BAR0 di nuovo, controllo dell'identità e del POST azzerato
+        fBar0 = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+        if (fBar0) { fMmio = (volatile uint8_t *)fBar0->getVirtualAddress(); fBar0Len = (uint32_t)fBar0->getLength(); }
+        uint32_t boot0 = rd32(NV_PMC_BOOT_0);
+        putK(P, "boot0", boot0);
+        bool postAfterOn = (rd32(NV_DEVINIT_STATUS) & 0x2) != 0;
+        strK(P, "post-after-on", postAfterOn ? "Yes" : "No");
+        if (!fMmio || ((boot0 >> 20) & 0x1FF) != 0x137) { fGone = true; r = "GPU non riconosciuta"; }
+        else if (postAfterOn) r = "GPU non spenta (POST ancora fatto)";
+        else {
+            // §2.7 nuovo POST dalla VBIOS in memoria
+            if (runDevinit()) {
+                if (!bootFlag("-ppostnopreos")) runPreOs();
+                report("dopo");
+            }
+            uint32_t memrng = rd32(NV_PFB_MMU_LOCAL_MEMORY_RANGE);
+            uint32_t mb = (uint32_t)(((uint64_t)((memrng >> 4) & 0x3f) << ((memrng & 0xf) + 20)) >> 20);
+            putK(P, "vram-mb", mb);
+            putK(P, "pmc", rd32(NV_PMC_ENABLE));
+            r = (rd32(NV_DEVINIT_STATUS) & 0x2) && mb == 4096 ? "GPU spenta, riaccesa e ripostata" : "POST fallito";
+        }
+    }
+    putK(P, "ms", (uint32_t)((nowNs() - t0) / 1000000));
+    strK(P, "result", r);
+    PSLOG("reset: %s (OFF 0x%x, ON 0x%x, ID spento 0x%08x, acceso 0x%08x)", r, rOff, rOn, idOff, idOn);
+    IOLockUnlock(fCmdLock);
+    return fGone ? kIOReturnNoDevice : kIOReturnSuccess;
+}
+
+// ===== 0.13.0 (ANALISI_14, fase 1): comandi da pascalctl attraverso un user client =====
+// Le prove sono le stesse dell'avvio: runCommand imposta fCmdFlag e le richiama. Solo root, un client, una
+// prova per volta. Selettori: 0 status, 1 test <id>.
+static const struct { uint32_t id; const char *flag; bool bar1; } kCmds[] = {
+    { 1, "-ppostwr", true }, { 2, "-ppostcmd", true }, { 3, "-ppostce", true }, { 4, "-ppostq", true },
+    { 5, "-ppostsys", true }, { 6, "-ppostgr", false }, { 7, "-ppostscrub", false },
+};
+
+bool PascalPost::testEnabled(const char *flag) const {
+    return bootFlag(flag) || (fCmdFlag && strcmp(fCmdFlag, flag) == 0);
+}
+
+IOReturn PascalPost::runCommand(uint32_t id, uint64_t *seqOut) {
+    const char *flag = nullptr; bool bar1 = false;
+    for (const auto &c : kCmds) if (c.id == id) { flag = c.flag; bar1 = c.bar1; }
+    if (!flag) return kIOReturnBadArgument;
+    if (!fCmdLock || !IOLockTryLock(fCmdLock)) return kIOReturnBusy;
+    IOReturn ret = kIOReturnSuccess;
+    if (fGone || !fMmio || ((rd32(NV_PMC_BOOT_0) >> 20) & 0x1FF) != 0x137) ret = kIOReturnNotReady;   // GPU sparita o non GP107
+    else if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) ret = kIOReturnNotReady;                       // POST non fatto
+    else {
+        fCmdFlag = flag;
+        fCmdSeq++;
+        put32("PS-ctl-seq", fCmdSeq);
+        setProperty("PS-ctl-last", flag);
+        PSLOG("pascalctl: comando %u (%s), sequenza %u", id, flag, fCmdSeq);
+        if (bar1) probeBar1();          // rimappa BAR1, confronto 6 campioni, poi la prova richiesta
+        else if (id == 6) grRecon();
+        else scrubTest();
+        fCmdFlag = nullptr;
+    }
+    if (seqOut) *seqOut = fCmdSeq;
+    IOLockUnlock(fCmdLock);
+    return ret;
+}
+
+void PascalPost::status(uint64_t out[5]) {
+    out[0] = 0x000E00;                                       // versione 0.14.0
+    out[1] = fMmio ? ((rd32(NV_DEVINIT_STATUS) >> 1) & 1) : 0;
+    out[2] = fMmio ? rd32(NV_PMC_ENABLE) : 0xFFFFFFFFu;
+    out[3] = fCmdSeq;
+    out[4] = fCmdFlag ? 1 : 0;
+}
+
+void PascalPost::status7(uint64_t out[7]) {
+    status(out);
+    out[5] = fwMask();
+    out[6] = fResetCount | (fGone ? 0x80000000ull : 0);
+}
+
+bool PascalPost::claimClient() { return OSCompareAndSwap(0, 1, &fClientOpen); }
+void PascalPost::releaseClient() { OSCompareAndSwap(1, 0, &fClientOpen); }
+
+class PascalPostUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(PascalPostUserClient)
+    PascalPost *fOwner = nullptr;
+    bool fClaimed = false;
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    IOReturn clientClose() override;
+    void stop(IOService *provider) override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+};
+
+OSDefineMetaClassAndStructors(PascalPostUserClient, IOUserClient)
+
+bool PascalPostUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
+    // solo amministratori (sudo)
+    if (clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return false;
+    return IOUserClient::initWithTask(owningTask, securityID, type, properties);
+}
+
+bool PascalPostUserClient::start(IOService *provider) {
+    fOwner = OSDynamicCast(PascalPost, provider);
+    if (!fOwner || !fOwner->claimClient()) return false;   // un solo client per volta
+    fClaimed = true;
+    if (!IOUserClient::start(provider)) { fOwner->releaseClient(); fClaimed = false; return false; }
+    return true;
+}
+
+IOReturn PascalPostUserClient::clientClose() {
+    if (fClaimed && fOwner) { fOwner->releaseClient(); fClaimed = false; }
+    terminate();
+    return kIOReturnSuccess;
+}
+
+void PascalPostUserClient::stop(IOService *provider) {
+    if (fClaimed && fOwner) { fOwner->releaseClient(); fClaimed = false; }
+    IOUserClient::stop(provider);
+}
+
+IOReturn PascalPostUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
+                                              IOExternalMethodDispatch *, OSObject *, void *) {
+    if (!fOwner || !a) return kIOReturnNotAttached;
+    switch (selector) {
+    case 0: {   // status: 5 valori (pascalctl 0.1) o 7 (0.2: firmware caricati, reset), nessun ingresso
+        if (a->scalarInputCount != 0 || (a->scalarOutputCount != 5 && a->scalarOutputCount != 7) ||
+            a->structureInputSize || a->structureOutputSize) return kIOReturnBadArgument;
+        uint64_t out[7];
+        fOwner->status7(out);
+        for (uint32_t i = 0; i < a->scalarOutputCount; i++) a->scalarOutput[i] = out[i];
+        return kIOReturnSuccess;
+    }
+    case 1: {   // test: 1 ingresso (id), 1 uscita (sequenza)
+        if (a->scalarInputCount != 1 || a->scalarOutputCount != 1 || a->structureInputSize || a->structureOutputSize)
+            return kIOReturnBadArgument;
+        if (a->scalarInput[0] > 0xff) return kIOReturnBadArgument;
+        return fOwner->runCommand((uint32_t)a->scalarInput[0], &a->scalarOutput[0]);
+    }
+    case 2: {   // fw: contenuto del file in ingresso (inline fino a 4 KB, oltre come descrittore); uscita slot, byte
+        if (a->scalarInputCount != 0 || a->scalarOutputCount != 2 || a->structureOutputSize) return kIOReturnBadArgument;
+        const uint8_t *src = nullptr; uint32_t len = 0; uint8_t *buf = nullptr;
+        if (a->structureInputDescriptor) {
+            IOMemoryDescriptor *md = a->structureInputDescriptor;
+            uint64_t l = md->getLength();
+            if (!l || l > kFwMaxSize) return kIOReturnBadArgument;
+            buf = (uint8_t *)IOMalloc((vm_size_t)l);
+            if (!buf) return kIOReturnNoMemory;
+            if (md->prepare() != kIOReturnSuccess) { IOFree(buf, (vm_size_t)l); return kIOReturnVMError; }
+            uint64_t got = md->readBytes(0, buf, l);
+            md->complete();
+            if (got != l) { IOFree(buf, (vm_size_t)l); return kIOReturnVMError; }
+            src = buf; len = (uint32_t)l;
+        } else {
+            src = (const uint8_t *)a->structureInput; len = a->structureInputSize;
+        }
+        IOReturn r = fOwner->fwLoad(src, len, &a->scalarOutput[0]);
+        a->scalarOutput[1] = len;
+        if (buf) IOFree(buf, len);
+        return r;
+    }
+    case 3: {   // reset: nessun ingresso, 1 uscita (contatore dei reset); dettagli in PS-reset-*
+        if (a->scalarInputCount != 0 || a->scalarOutputCount != 1 || a->structureInputSize || a->structureOutputSize)
+            return kIOReturnBadArgument;
+        IOReturn r = fOwner->resetGpu();
+        uint64_t out[7]; fOwner->status7(out);
+        a->scalarOutput[0] = out[6];
+        return r;
+    }
+    default:
+        return kIOReturnUnsupported;
+    }
+}
+
+IOService *PascalPost::probe(IOService *provider, SInt32 *score) {
+    if (!bootFlag("-ppost")) return nullptr;    // senza -ppost lascia il dispositivo a PascalProbe
+    return IOService::probe(provider, score);
+}
+
+bool PascalPost::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    fPci = OSDynamicCast(IOPCIDevice, provider);
+    if (!fPci) return false;
+    fPci->retain();
+    setProperty("PS-version", "0.14.0");
+    setProperty("IOUserClientClass", "PascalPostUserClient");   // 0.13.0: pascalctl
+    fCmdLock = IOLockAlloc();
+    PSLOG("avvio su macOS kernel %d.%d", version_major, version_minor);
+
+    fPci->setMemoryEnable(true);
+    fPci->setBusMasterEnable(true);
+    fBar0 = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (fBar0) { fMmio = (volatile uint8_t *)fBar0->getVirtualAddress(); fBar0Len = (uint32_t)fBar0->getLength(); }
+
+    uint32_t boot0 = rd32(NV_PMC_BOOT_0);
+    uint32_t t0 = rd32(NV_PTIMER_TIME_0); IODelay(1000); uint32_t t1 = rd32(NV_PTIMER_TIME_0);
+    if (((boot0 >> 20) & 0x1FF) != 0x137 || t0 == t1) {
+        PSLOG("GPU non pronta o non GP107 (PMC_BOOT_0 0x%08x): mi fermo", boot0);
+        setProperty("PS-result", "gpu non pronta");
+    } else {
+        report("prima");
+        if (rd32(NV_DEVINIT_STATUS) & 0x2) {
+            PSLOG("POST già eseguito: non faccio niente");
+            setProperty("PS-result", "gia postata");
+        } else if (!readVbios()) {
+            setProperty("PS-result", "vbios non leggibile");
+        } else if (runDevinit()) {
+            if (!bootFlag("-ppostnopreos")) runPreOs();
+            report("dopo");
+        } else {
+            report("dopo");
+        }
+    }
+    if (rd32(NV_DEVINIT_STATUS) & 0x2) { reportFifo(); probeBar1(); grRecon(); scrubTest(); }
+    // 0.14.0: la VBIOS resta in memoria per pascalctl reset (liberata in stop)
+    registerService();
+    return true;    // resta caricato, così le proprietà si leggono con ioreg
+}
+
+void PascalPost::stop(IOService *provider) {
+    fMmio = nullptr; fBar0Len = 0;
+    OSSafeReleaseNULL(fBar1);
+    OSSafeReleaseNULL(fBar0);
+    OSSafeReleaseNULL(fRom);
+    OSSafeReleaseNULL(fPci);
+    for (auto &d : fFw) OSSafeReleaseNULL(d);
+    if (fCmdLock) { IOLockFree(fCmdLock); fCmdLock = nullptr; }
+    IOService::stop(provider);
+}

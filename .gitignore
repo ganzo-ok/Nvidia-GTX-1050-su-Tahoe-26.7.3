@@ -1,0 +1,58 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.build/
+
+# Kext compilati e bundle
+*.kext/
+*.kext/**/*.o
+*.kext/**/*.dylib
+out_*/
+out*/
+build/
+
+# Binari
+pascalctl
+*.bin
+*.blob
+*.aml
+
+# EFI
+EFI/
+EFI_test_*/
+EFI_residente_*/
+
+# Firmware proprietario (non includere)
+firmware/
+linux-firmware/
+Driver linux 64bit/
+
+# Test e log
+TEST_*/
+*.log
+*.txt
+*.dmp
+
+# File temporanei
+*.tmp
+*.swp
+*~
+
+# Chiavetta di sistema (non toccare)
+"Chiavetta funzionante Touchscreen"/
+
+# Archivi superati
+ARCHIVIO_SUPERATI_01/
+
+# Database e cache
+tree.json
+*.zip
