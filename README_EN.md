@@ -17,7 +17,7 @@ The **Intel HD 630** handles the display; the NVIDIA GPU is used as a compute of
 | GR engine (compute) | ✅ Verified (compute programs, 16384 threads) |
 | GR golden context | ✅ Verified (FECS/GPCCS started) |
 | GPU library (matrices, map, div, sqrt, exp2, log2) | ✅ Verified bit-exact |
-| C interface (`libpascalgpu.dylib`) | ✅ Verified |
+| C interface (`libpascalgpu.dylib` / `pascalgpu_c`) | ✅ Verified |
 | GPU reset without reboot | ✅ Verified (~0.7 s) |
 | Reclocking (frequencies > 607 MHz) | ❌ Blocked (requires NVIDIA-signed PMU ucode) |
 | 3D rendering / NVIDIA Metal | ❌ Not started |
@@ -32,16 +32,20 @@ The **Intel HD 630** handles the display; the NVIDIA GPU is used as a compute of
 PascalPost/
 ├── README.md              # Italian version
 ├── README_EN.md           # English version (this file)
-├── LICENSE                # License for original code
+├── LICENSE                # MIT License for original code
 ├── CONTRIBUTING.md        # Contribution rules
 ├── SECURITY.md            # Security policy
 ├── .gitignore             # Files to exclude
 ├── src/
-│   ├── PascalPost/        # Kext sources (PascalPost_NN.cpp versions)
-│   ├── pascalctl/         # Command-line tool (pascalctl_NN.c)
-│   ├── acr/               # ACR/WPR firmware tools
-│   └── gpu/               # GPU library (Python and C)
-├── docs/                  # Documentation and analysis (.md files)
+│   ├── PascalPost/        # Main kext v1.0–0.55 (PascalPost_NN.cpp, Info_NN.plist, build_NN.sh)
+│   ├── PascalProbe/       # Diagnostic kext (PCI probe, VBIOS, performance)
+│   ├── pascalctl/         # CLI tool v1–21 (pascalctl_NN.c, build_pascalctl_NN.sh)
+│   ├── acr/               # ACR/WPR/PMU tools (costruisci_wpr_01–11, genera_*)
+│   ├── gpu/               # GPU library (Python + C: pascalgpu_c_01–03, CPU/GPU tests)
+│   ├── hd630/             # Intel HD 630 measurement tool (Swift)
+│   ├── lavori/            # Various utilities (logistics, clock, verification)
+│   └── USBMap/            # USB port maps (UTBMap kext)
+├── docs/                  # Technical analyses (ANALISI_27–45, USB_01)
 └── scripts/               # Build and install scripts
 ```
 
@@ -53,7 +57,7 @@ To respect licenses and intellectual property rights, **do not include**:
 
 - NVIDIA firmware (`firmware/` folder) — users must obtain it from `linux-firmware` or the official NVIDIA driver
 - Proprietary NVIDIA Linux drivers (`.run`) — NVIDIA proprietary license
-- Compiled kext binaries
+- Compiled kext binaries (`*.kext`, `out_*/` folders)
 - Complete EFI images (contain third-party kexts)
 - NullMoth clone — link to the original repository: https://github.com/nullmoth/nvidia-macos-driver
 
@@ -65,6 +69,7 @@ To respect licenses and intellectual property rights, **do not include**:
 - **NVIDIA GTX 1050 Mobile (GP107, `10de:1c8d`)**
 - **macOS Tahoe 26.7.1**
 - Dedicated test USB drive (do not use the system drive)
+- Full Xcode (Command Line Tools are not enough)
 
 ---
 
@@ -75,21 +80,45 @@ To respect licenses and intellectual property rights, **do not include**:
 - Full Xcode (Command Line Tools are not enough)
 - macOS kernel headers
 - Formatted and mounted test USB drive
+- NVIDIA firmware from `linux-firmware` (see below)
 
-### Build PascalPost Kext
+### Build PascalPost Kext (v1.0–0.55)
 
 ```bash
 cd src/PascalPost
-bash build_NN.sh   # where NN is the desired version (e.g. build_31.sh)
+bash build_NN.sh   # where NN is the desired version (e.g. build_31.sh, build_55.sh)
 ```
 
 The resulting bundle is in `src/PascalPost/out_NN/PascalPost.kext`.
+
+**Firmware note**: scripts `build_24.sh`, `build_30.sh`, `build_34.sh`, `build_41.sh`, `build_51.sh` require the `scrubber.bin` firmware (gp102/nvdec/scrubber.bin from `linux-firmware`). Set `FW_PATH` if not in default location:
+
+```bash
+FW_PATH=/path/to/scrubber.bin bash build_51.sh
+```
 
 ### Build pascalctl
 
 ```bash
 cd src/pascalctl
-# compile according to instructions in the source file
+# Each version has its own build script: build_pascalctl_NN.sh
+bash build_pascalctl_21.sh
+```
+
+### ACR/WPR Tools
+
+```bash
+cd src/acr
+python3 costruisci_wpr_09_preimage.py    # example
+python3 genera_compute_01.py             # generates GR compute header
+```
+
+### GPU Library (C)
+
+```bash
+cd src/gpu
+bash build_c_03.sh
+# Produces libpascalgpu.dylib and headers
 ```
 
 ---
@@ -113,6 +142,7 @@ cd src/pascalctl
 - Do not touch the system drive ("Chiavetta funzionante Touchscreen")
 - Every code revision saved as a new file with `_NN` suffix
 - Before modifying the USB drive: backup, hash, and snapshot
+- **Before every push**: verify cleanup checklist (no compiled kexts, no firmware, no local paths, no internal docs)
 
 ---
 
