@@ -5,7 +5,7 @@
 #   di leggere lo stato errore del priv-ring SYS (0x122120 ADR, 0x122124 WRDAT, 0x122128 INFO, 0x12212c CODE) per
 #   classificare i fault 0xbadf____ (Linux sera-40). NESSUN altro cambio, NESSUNA scrittura abilitata. Vedi NOTE_0.39.0.
 # SICUREZZA: identica a sostituisci_kext_38.sh. Opera SOLO sul volume 'NIVIDIA' esterno+rimovibile+USB da ~16.1 GB,
-#   diverso da SCAMBIO; verifica che il kext attuale sia il 0.38.0 atteso e che la config sia quella di EFI_test_43;
+#   diverso dal volume di destinazione; verifica che il kext attuale sia il 0.38.0 atteso e che la config sia quella di EFI_test_43;
 #   OC_EFI interna solo controllata (invariante). Snapshot in EFI_test_51.
 # Uso:  bash src/PascalPost/sostituisci_kext_39.sh
 #
@@ -49,9 +49,9 @@ WBYTES=$(diskutil info "/dev/$WHOLE" | awk -F'[()]' '/Disk Size/{print $2}' | aw
 [ -n "$WBYTES" ] || stop "dimensione disco non leggibile"
 LO=$((EXPECT_BYTES*95/100)); HI=$((EXPECT_BYTES*105/100))
 [ "$WBYTES" -ge "$LO" ] && [ "$WBYTES" -le "$HI" ] || stop "dimensione $WBYTES fuori range (~$EXPECT_BYTES): NON e' la chiavetta giusta"
-if [ -d /Volumes/SCAMBIO ]; then
-  SCAMBIO_WHOLE=$(diskutil info /Volumes/SCAMBIO | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
-  [ "$WHOLE" != "$SCAMBIO_WHOLE" ] || stop "il bersaglio coincide col disco di SCAMBIO ($WHOLE)! ANNULLO"
+if [ -d /Volumes/TARGET_VOLUME ]; then
+  TARGET_VOLUME_WHOLE=$(diskutil info /Volumes/TARGET_VOLUME | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
+  [ "$WHOLE" != "$TARGET_VOLUME_WHOLE" ] || stop "il bersaglio coincide col disco di TARGET_VOLUME ($WHOLE)! ANNULLO"
 fi
 for v in "Chiavetta funzionante Touchscreen" LINUXLIVE; do
   [ -d "/Volumes/$v" ] && stop "e' montata anche '$v': scollegala e riprova" || true

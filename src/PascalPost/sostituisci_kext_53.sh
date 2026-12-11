@@ -5,7 +5,7 @@
 #   STARTCPU, attende MAILBOX0=0xd1, rilegge IMEM[0] (atteso 0x004000d0). Solo diagnostica, nessun clock toccato.
 # NON riformatta, NON tocca OpenCore/config: la EFI (con -ppost) e' gia' corretta.
 # SICUREZZA: identica a sostituisci_kext_46.sh. Opera SOLO sul volume 'NIVIDIA' esterno+rimovibile+USB da ~16.1 GB,
-#   diverso da SCAMBIO; verifica kext attuale 0.51.0 e config EFI_test_43; OC_EFI interna solo controllata (invariante,
+#   diverso dal volume di destinazione; verifica kext attuale 0.51.0 e config EFI_test_43; OC_EFI interna solo controllata (invariante,
 #   AIRDROP). Snapshot in EFI_test_65.
 # Uso:  bash src/PascalPost/sostituisci_kext_48.sh
 #
@@ -48,9 +48,9 @@ WBYTES=$(diskutil info "/dev/$WHOLE" | awk -F'[()]' '/Disk Size/{print $2}' | aw
 [ -n "$WBYTES" ] || stop "dimensione disco non leggibile"
 LO=$((EXPECT_BYTES*95/100)); HI=$((EXPECT_BYTES*105/100))
 [ "$WBYTES" -ge "$LO" ] && [ "$WBYTES" -le "$HI" ] || stop "dimensione $WBYTES fuori range (~$EXPECT_BYTES): NON e' la chiavetta giusta"
-if [ -d /Volumes/SCAMBIO ]; then
-  SCAMBIO_WHOLE=$(diskutil info /Volumes/SCAMBIO | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
-  [ "$WHOLE" != "$SCAMBIO_WHOLE" ] || stop "il bersaglio coincide col disco di SCAMBIO ($WHOLE)! ANNULLO"
+if [ -d /Volumes/TARGET_VOLUME ]; then
+  TARGET_VOLUME_WHOLE=$(diskutil info /Volumes/TARGET_VOLUME | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
+  [ "$WHOLE" != "$TARGET_VOLUME_WHOLE" ] || stop "il bersaglio coincide col disco di TARGET_VOLUME ($WHOLE)! ANNULLO"
 fi
 for v in "Chiavetta funzionante Touchscreen" LINUXLIVE; do
   [ -d "/Volumes/$v" ] && stop "e' montata anche '$v': scollegala e riprova" || true
