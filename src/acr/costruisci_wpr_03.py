@@ -200,7 +200,8 @@ while True:
     check(t[7] + t[8] <= len(l.img) + 0 and t[9] + t[10] <= max(len(l.img), t[9] + t[10]), '%s: app' % l.name)
     o += SZ_WPR_HDR
 check(seen == [l.id for l in lsfws], 'ordine/ID')
-check(wpr_size <= 0x40000, 'dimensione')
+# dimensione: col PMU segnaposto resta piccola (<=0x40000); col PMU reale cresce -> basta che l'allocazione (ombra+WPR) stia in 1 MiB
+check(wpr_size <= 0x40000 if PMU_SRC is None else alloc <= 0x200000, 'dimensione')
 
 # ---- rapporto ----
 os.makedirs(outdir, exist_ok=True)
