@@ -2131,6 +2131,15 @@ static const uint8_t  kMicroDma[102] = {
     0x8f,0x03,0x00,0x00,0xfa,0x9f,0x00,0x09,0x40,0x8f,0xd1,0x00,
     0x00,0xfa,0x9f,0x00,0xf8,0x02,
 };
+// 0.55.0 passo-A (guida utente, TEST_89 run05 mb1=0): micro-ucode MINIMO di marker, NESSUNA DMA. Byte riusati da kMicroDma
+// (gia' confermati da envydis): mov $r9 0x44 / mov $r15 0xaa / iowr I[$r9] $r15 (MAILBOX1=0xAA) ; mov $r9 0x40 /
+// mov $r15 0xd1 / iowr I[$r9] $r15 (MAILBOX0=0xD1) ; exit. Isola caricamento IMEM/BOOTVEC/entry/lettura-marker dalla DMA.
+// Atteso se load/bootvec/entry OK: mb1=0xAA, mbox0=0xD1, done=Yes. Se mb1=0 => il problema e' a monte della DMA (load/start).
+static const uint32_t kMicroMarkLen = 22;
+static const uint8_t  kMicroMark[22] = {
+    0x89,0x44,0x00,0x00, 0x8f,0xaa,0x00,0x00, 0xfa,0x9f,0x00,
+    0x09,0x40, 0x8f,0xd1,0x00,0x00, 0xfa,0x9f,0x00, 0xf8,0x02,
+};
 [[maybe_unused]] static constexpr uint32_t kE2056SigPatchLoc = 0x1710;
 // (B) firma HS (CORREZIONE 0.43.0/sera-69, labeling nvdriver gp106): tag 0x3d = PRODUCTION, tag 0x39 = development.
 //     Prima avevamo invertito (patchavamo la 0x39=dev su chip prod-fused) = CANDIDATO CAUSA-RADICE del muro e2056.
@@ -2427,18 +2436,23 @@ void PascalPost::acrDiag(const char *p) {
 void PascalPost::acrMicroDma(const char *p) {
     uint64_t pa  = fAcrRam ? fAcrRam->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone) : 0;
     uint32_t pa8 = (uint32_t)(pa >> 8);
-    // reset locale del falcon -> stato NON-secure pulito prima del PIO-load (Linux: "GPU resettata prima").
-    // 0.51.0 FIX (TEST_89 sera-96: load-verify=No): dopo il reset il falcon SCRUBBA IMEM/DMEM; bisogna ATTENDERE la
-    // fine dello scrub (DMACTL 0x10c bit[2:1] -> 0) PRIMA di scrivere l'IMEM, altrimenti lo scrub azzera il micro-ucode.
-    // In 0.50.0 avevo un IODelay(200) fisso -> scrivevo durante lo scrub -> load-verify=No. waitReg = gm200 reset_wait_mem.
-    mask32(NV_SEC2 + 0x3c0, 0x1, 0x1); IODelay(10); mask32(NV_SEC2 + 0x3c0, 0x1, 0x0);
-    bool scrubOk = waitReg(NV_SEC2 + 0x10c, 0x6, false, 10000);
-    // copia il micro-ucode e patcha offset 0x34 (4B little-endian) = PA>>8   (0.54.0 v2: era 0x1e)
+    // 0.55.0 (TEST_89 run05: mb1=0 => il micro-ucode NON e' MAI partito in nessun run di TEST-beta). Causa: il percorso
+    // e2056 che FUNZIONA (il BL gira fino a PC 0x100) NON fa un reset qui. La sequenza principale (PMC + reset 0x3c0 +
+    // attesa-scrub + chip-id 0x084) ha gia' resettato+scrubbato il falcon; acrLoadRm carica l'IMEM e acrTest avvia SENZA
+    // un secondo reset. Il mio reset 0x3c0 in piu' rimetteva il falcon in uno stato che NON esegue da BOOTVEC -> tolto.
+    // Lo scrub e' gia' finito a questo punto, quindi l'IMEM e' scrivibile (load-verify lo conferma).
+    bool scrubOk = !(rd32(NV_SEC2 + 0x10c) & 0x6);    // scrub gia' idle (dalla sequenza principale), nessun reset qui
+    // 0.55.0 passo-A (guida utente): se acr-cfg ha anche il bit 0x400 -> ucode MINIMO di marker (nessuna DMA, non patchato),
+    // per isolare caricamento/BOOTVEC/entry dalla DMA. Altrimenti (solo 0x200) -> micro-ucode v2 completo (con DMA), che va
+    // patchato all'offset 0x34 (4B little-endian) = PA>>8 (0.54.0 v2: era 0x1e).
+    const bool mark = (fAcrCfg & 0x400) != 0;
+    const uint8_t *src = mark ? kMicroMark : kMicroDma;
+    const uint32_t slen = mark ? kMicroMarkLen : kMicroDmaLen;
     uint8_t uc[104];                              // 102 (v2) arrotondato a multiplo di 4
-    for (uint32_t i = 0; i < kMicroDmaLen; i++) uc[i] = kMicroDma[i];
-    for (uint32_t i = kMicroDmaLen; i < 104; i++) uc[i] = 0;
-    uc[0x34] = (uint8_t)(pa8);        uc[0x35] = (uint8_t)(pa8 >> 8);
-    uc[0x36] = (uint8_t)(pa8 >> 16);  uc[0x37] = (uint8_t)(pa8 >> 24);
+    for (uint32_t i = 0; i < slen; i++) uc[i] = src[i];
+    for (uint32_t i = slen; i < 104; i++) uc[i] = 0;
+    if (!mark) { uc[0x34] = (uint8_t)(pa8);        uc[0x35] = (uint8_t)(pa8 >> 8);
+                 uc[0x36] = (uint8_t)(pa8 >> 16);  uc[0x37] = (uint8_t)(pa8 >> 24); }
     // carica in IMEM a 0x400, blocco/tag 4, NON-secure (IMEMC bit28=0): cosi' lo xcld che scrive IMEM[0] non lo tocca
     wr32(NV_SEC2 + 0x180, (1u << 24) | 0x400);   // IMEMC: AINCW, addr 0x400
     wr32(NV_SEC2 + 0x188, 4);                     // IMEMT: tag blocco 4
@@ -2463,6 +2477,7 @@ void PascalPost::acrMicroDma(const char *p) {
     wr32(NV_SEC2 + 0x180, (1u << 25) | 0x000);   // AINCR, addr 0
     uint32_t w0 = rd32(NV_SEC2 + 0x184), w1 = rd32(NV_SEC2 + 0x184),
              w2 = rd32(NV_SEC2 + 0x184), w3 = rd32(NV_SEC2 + 0x184);
+    strK(p, "microdma-mode", mark ? "marker" : "dma");     // 0.55.0: quale ucode e' girato (passo-A marker vs v2 DMA)
     putK(p, "microdma-pa8", pa8);
     putK(p, "microdma-img-ram-page", (uint32_t)(pa >> 12));
     strK(p, "microdma-scrub-ok", scrubOk ? "Yes" : "No");   // 0.51.0: fine scrub IMEM/DMEM prima del load
