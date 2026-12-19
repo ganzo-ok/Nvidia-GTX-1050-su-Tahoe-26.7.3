@@ -3,7 +3,7 @@
 # la riformatta FAT32 col nome NIVIDIA, vi copia la EFI di test (da EFI_test_43, avviabile) con il kext 0.32.0 al
 # posto della 0.31.0, e salva lo snapshot EFI_test_44.
 # SICUREZZA: opera SOLO su una USB esterna+rimovibile da ~16.1 GB individuata PER NOME (NIVIDIA); verifica che NON sia
-# il disco di SCAMBIO (Ubuntu, disk7) né altri; non tocca OC_EFI (controlla solo che resti invariata prima/dopo).
+# il disco di TARGET_VOLUME (Ubuntu, disk7) né altri; non tocca OC_EFI (controlla solo che resti invariata prima/dopo).
 # Uso:  bash src/PascalPost/ricrea_nividia_02.sh
 set -euo pipefail
 PRJ=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,10 +43,10 @@ WBYTES=$(diskutil info "/dev/$WHOLE" | awk -F'[()]' '/Disk Size/{print $2}' | aw
 [ -n "$WBYTES" ] || stop "dimensione disco non leggibile"
 LO=$((EXPECT_BYTES*95/100)); HI=$((EXPECT_BYTES*105/100))
 [ "$WBYTES" -ge "$LO" ] && [ "$WBYTES" -le "$HI" ] || stop "dimensione $WBYTES fuori range atteso (~$EXPECT_BYTES): NON è la chiavetta giusta"
-# il disco bersaglio NON deve essere quello di SCAMBIO/Ubuntu
-if [ -d /Volumes/SCAMBIO ]; then
-  SCAMBIO_WHOLE=$(diskutil info /Volumes/SCAMBIO | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
-  [ "$WHOLE" != "$SCAMBIO_WHOLE" ] || stop "il bersaglio coincide col disco di SCAMBIO ($WHOLE)! ANNULLO"
+# il disco bersaglio NON deve essere quello di TARGET_VOLUME/Ubuntu
+if [ -d /Volumes/TARGET_VOLUME ]; then
+  TARGET_VOLUME_WHOLE=$(diskutil info /Volumes/TARGET_VOLUME | awk -F': *' '/Part of Whole/{print $2}' | head -1 | tr -d ' ')
+  [ "$WHOLE" != "$TARGET_VOLUME_WHOLE" ] || stop "il bersaglio coincide col disco di TARGET_VOLUME ($WHOLE)! ANNULLO"
 fi
 # non deve essere montata la Touchscreen o LINUXLIVE (doppia sicurezza)
 for v in "Chiavetta funzionante Touchscreen" LINUXLIVE; do

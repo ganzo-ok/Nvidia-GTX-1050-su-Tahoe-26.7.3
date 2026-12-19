@@ -6,7 +6,7 @@ Unico punto di partenza. Leggere poi `TEST_40/PROCEDURA_01.md` (prossima prova),
 Dopo **ogni** passo, prima di rispondere, e non alla fine della sessione (il limite di utilizzo può arrivare in qualsiasi momento):
 1. `REGISTRO_MODIFICHE_01.md`: aggiungere in fondo cosa è stato fatto, hash, esito (solo aggiunte).
 2. `TEST_N/`: uscite dei comandi, `ioreg`, `PROCEDURA_01.md`, `RISULTATI_01.md`.
-3. Memoria `~/.claude/projects/-Users-stefanomastrodonato-Driver-Nvidia-GTX-1050-MacOS/memory/project-pascal-driver.md`: una riga con stato e prossimo passo.
+3. Aggiornare la nota di stato interna con una riga su stato e prossimo passo.
 4. A fine fase: aggiornare un nuovo `RIEPILOGO_NN`.
 Niente di importante nello scratchpad (si svuota al riavvio).
 
@@ -14,7 +14,7 @@ Niente di importante nello scratchpad (si svuota al riavvio).
 - Rispondere **sempre in italiano**, in modo semplice; tabelle brevi; dichiarare cosa NON è verificato.
 - Progetto personale non commerciale: GTX 1050 Mobile (GP107, 10de:1c8d) su Dell XPS 15 9560, macOS Tahoe 26.7.1. La NVIDIA calcola, la HD 630 fa lo schermo. Non dire che la GTX è usabile per Metal.
 - Prove solo sull'XPS 9560 e con la chiavetta **NIVIDIA** (riconoscerla per nome, mai per numero di disco). Mai toccare "Chiavetta funzionante Touchscreen". LINUXLIVE: solo eccezione per Linux (approvata); tenerla com'è.
-- **OC_EFI** (EFI interna) non si modifica: config `290c5da39f367615373af94527cb88d8825a48d46e43916c0156de0724c8d893` (dal 29/11/2026: modificata dall'utente per AirDrop con Intel AX210, backup `EFI_residente_03`, elenco hash `EFI_residente_03_SHA256_01.txt`). Prima: `e669344e…` (`EFI_residente_02`): gli installer vecchi la controllano ancora e si fermerebbero; i nuovi devono usare `290c5da3…`. Non usare né proporre il PC Windows aziendale. Non riproporre BricsCAD/CAD.
+- **OC_EFI** (EFI interna) non si modifica: verificata invariante tramite hash prima/dopo gli aggiornamenti sulla chiavetta di test.
 - Ogni revisione è un file nuovo con suffisso `_NN`; mai sovrascrivere versioni provate.
 - Prima di cambiare NIVIDIA: backup e hash in `TEST_N/`, snapshot `EFI_test_NN`, config controllato con `plutil -lint`, OC_EFI verificata uguale (lo fanno gli `installa_testNN_01.sh`).
 - Kext nuovo: primo avvio con il solo `-ppost` deve comportarsi come prima; poi comandi **uno alla volta** con `sudo pascalctl`, dal 25/11 li lancia l'agente nel pannello Terminale con uno script che si ferma al primo errore; la password la scrive sempre l'utente. Dopo prova sporca: `pascalctl reset` o spegnimento completo.
