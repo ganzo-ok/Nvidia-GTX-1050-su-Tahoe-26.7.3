@@ -21,7 +21,8 @@ out*/
 build/
 
 # Binari
-pascalctl
+/pascalctl
+src/pascalctl/pascalctl
 *.bin
 *.blob
 *.aml
@@ -55,4 +56,5 @@ ARCHIVIO_SUPERATI_01/
 
 # Database e cache
 tree.json
-*.zipREGOLE_PULIZIA_REPO.md
+*.zip
+REGOLE_PULIZIA_REPO.md

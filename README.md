@@ -15,11 +15,13 @@ La **HD 630** gestisce il display; la NVIDIA è usata come acceleratore di calco
 | Letture BAR1 / VRAM | ✅ Verificato |
 | Copy engine (LCE2) | ✅ Verificato (copia VRAM, DMA RAM↔VRAM) |
 | Motore GR (compute) | ✅ Verificato (programmi compute, 16384 thread) |
-| Contesto GR golden | ✅ Verificato (FECS/GPCCS avviati) |
+| Contesto GR golden | ✅ Verificato (FECS/GPCCS avviati; FASE C golden ctx GP107 in coda) |
+| Secure boot SEC2-RTOS (LS mode) | ✅ Verificato (`loader_config_v1` 56 B → FECS+GPCCS `LSMODE=1`, `sctl=0x7021`) |
+| Pipeline COMPUTE (Ramo B LS) | ✅ Verificato (discovery FECS = `nouveau` GP107: `ctx 0x62400`, `zcull 0x50400`, `pm 0x1d00`; 2 GPC / 5 TPC) |
 | Libreria GPU (matrici, map, div, sqrt, exp2, log2) | ✅ Verificato bit a bit |
 | Interfaccia C (`libpascalgpu.dylib` / `pascalgpu_c`) | ✅ Verificato |
 | Reset GPU senza riavvio | ✅ Verificato (~0,7 s) |
-| Reclocking (frequenze > 607 MHz) | ❌ Bloccato (serve ucode PMU firmato NVIDIA) |
+| Reclocking (frequenze > 607 MHz) | ❌ Bloccato (`0x137000=0xbadf5040` anche in LS completo; gate = PRIV ring, non solo secure-boot) |
 | Rendering 3D / Metal NVIDIA | ❌ Non iniziato |
 
 **Non dichiarare che la GTX è usabile come acceleratore Metal su macOS.** Nessun driver Metal per Pascal è disponibile.
@@ -37,15 +39,15 @@ PascalPost/
 ├── SECURITY.md            # Policy di sicurezza
 ├── .gitignore             # File da escludere
 ├── src/
-│   ├── PascalPost/        # Kext principale v1.0–0.55 (PascalPost_NN.cpp, Info_NN.plist, build_NN.sh)
+│   ├── PascalPost/        # Kext principale v1.0–0.81 (PascalPost_NN.cpp, Info_NN.plist, build_NN.sh)
 │   ├── PascalProbe/       # Kext diagnostico (probe PCI, VBIOS, performance)
-│   ├── pascalctl/         # Tool CLI v1–21 (pascalctl_NN.c, build_pascalctl_NN.sh)
+│   ├── pascalctl/         # Tool CLI v1–29 (pascalctl_NN.c, build_pascalctl_NN.sh)
 │   ├── acr/               # Tool ACR/WPR/PMU (costruisci_wpr_01–11, genera_*)
 │   ├── gpu/               # Libreria GPU (Python + C: pascalgpu_c_01–03, test CPU/GPU)
 │   ├── hd630/             # Tool misura Intel HD 630 (Swift)
 │   ├── lavori/            # Utility varie (logistica, clock, verifica)
 │   └── USBMap/            # Mappe porte USB (UTBMap kext)
-├── docs/                  # Analisi tecniche (ANALISI_27–45, USB_01)
+├── docs/                  # Analisi tecniche (ANALISI_27–46, USB_01)
 └── scripts/               # Script di build e installazione
 ```
 
@@ -82,19 +84,19 @@ Per rispetto delle licenze e dei diritti di proprietà intellettuale, **non incl
 - Chiavetta USB formattata e montata
 - Firmware NVIDIA da `linux-firmware` (vedi sotto)
 
-### Build del kext PascalPost (v1.0–0.55)
+### Build del kext PascalPost (v1.0–0.81)
 
 ```bash
 cd src/PascalPost
-bash build_NN.sh   # dove NN è la versione desiderata (es. build_31.sh, build_55.sh)
+bash build_NN.sh   # dove NN è la versione desiderata (es. build_55.sh, build_81.sh)
 ```
 
 Il bundle risultante si trova in `src/PascalPost/out_NN/PascalPost.kext`.
 
-**Nota firmware**: gli script `build_24.sh`, `build_30.sh`, `build_34.sh`, `build_41.sh`, `build_51.sh` richiedono il firmware `scrubber.bin` (gp102/nvdec/scrubber.bin da `linux-firmware`). Impostare `FW_PATH` se non nel percorso di default:
+**Nota firmware**: gli script `build_60.sh`–`build_81.sh` (oltre a quelli precedenti che caricano lo scrubber) richiedono il firmware esterno `scrubber.bin` (`nvidia/gp102/nvdec/scrubber.bin` da `linux-firmware`) e il relativo file SHA-256 (`SHA256_01.txt`). Non sono inclusi nel repository per motivi di licenza. Impostare `FW_PATH` e `FW_SHA_LIST` se non nei percorsi di default:
 
 ```bash
-FW_PATH=/percorso/a/scrubber.bin bash build_51.sh
+FW_PATH=/percorso/a/scrubber.bin FW_SHA_LIST=/percorso/a/SHA256_01.txt bash build_81.sh
 ```
 
 ### Build di pascalctl
@@ -102,7 +104,7 @@ FW_PATH=/percorso/a/scrubber.bin bash build_51.sh
 ```bash
 cd src/pascalctl
 # Ogni versione ha il suo build script: build_pascalctl_NN.sh
-bash build_pascalctl_21.sh
+bash build_pascalctl_29.sh
 ```
 
 ### Tool ACR/WPR
